@@ -711,7 +711,26 @@ void OpenClBackend::forward_all(const int32_t* tokens, int n, int pos, float* lo
 
 }  // namespace
 
+std::string opencl_unsupported_reason(const Model& model) {
+    const ModelConfig& c = model.config();
+    if (c.arch != Arch::Llama && c.arch != Arch::Qwen2) return "the " + c.arch_name + " architecture has no OpenCL kernels";
+    std::vector<const GgufTensor*> matrices = {&model.output()};
+    if (!c.tied_embeddings) matrices.push_back(&model.token_embd());
+    for (const LayerWeights& l : model.layers()) {
+        matrices.insert(matrices.end(), {l.wq, l.wk, l.wv, l.wo, l.w_gate, l.w_up, l.w_down});
+    }
+    for (const GgufTensor* t : matrices) {
+        if (!gpu_format_supported(t->type)) {
+            return std::string(ggml_type_name(t->type)) + " weights (" + t->name + ") have no OpenCL layout";
+        }
+    }
+    return {};
+}
+
 std::unique_ptr<Backend> make_opencl_backend(const Model& model, const BackendOptions& options) {
+    if (const std::string why = opencl_unsupported_reason(model); !why.empty()) {
+        throw std::runtime_error("opencl backend: " + why + " (use --backend cpu)");
+    }
     return std::make_unique<OpenClBackend>(model, options);
 }
 

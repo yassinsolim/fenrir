@@ -49,8 +49,11 @@ void Model::load_config() {
     } else if (c.arch_name == "qwen2") {
         c.arch = Arch::Qwen2;
         c.rope_style = RopeStyle::Neox;
+    } else if (c.arch_name == "muse-glimmer") {
+        c.arch = Arch::MuseGlimmer;
+        c.rope_style = RopeStyle::Normal;
     } else {
-        throw std::runtime_error("unsupported architecture '" + c.arch_name + "' (supported: llama, qwen2)");
+        throw std::runtime_error("unsupported architecture '" + c.arch_name + "' (supported: llama, qwen2, muse-glimmer)");
     }
     c.name = std::string(g.get_string("general.name").value_or(""));
     if (c.name.empty()) c.name = basename_of(g.path());
@@ -89,6 +92,7 @@ void Model::load_config() {
     if (const auto scale = g.get_float(p + "rope.scale_linear"); scale && *scale > 0.0) {
         c.rope_freq_scale = static_cast<float>(1.0 / *scale);
     }
+    if (c.arch == Arch::MuseGlimmer) load_muse_glimmer_config();
 
     if (c.n_head_kv <= 0 || c.n_head % c.n_head_kv != 0) {
         throw std::runtime_error("head_count (" + std::to_string(c.n_head) + ") must be a multiple of head_count_kv (" +
@@ -105,6 +109,45 @@ void Model::load_config() {
     }
 }
 
+void Model::load_muse_glimmer_config() {
+    const GgufFile& g = *gguf_;
+    ModelConfig& c = config_;
+    const std::string p = c.arch_name + ".";
+    c.embed_norm = true;
+    c.rope_swa_only = true;  // the full-attention layers carry no positional rotation
+    const auto window = g.get_int(p + "attention.sliding_window");
+    if (!window || *window <= 0 || *window > (1 << 30)) {
+        throw std::runtime_error("missing or invalid metadata " + p + "attention.sliding_window");
+    }
+    c.n_swa = static_cast<int>(*window);
+
+    // Per-layer flags, or a period n: layer i slides unless i % n == n - 1.
+    const std::string pattern_key = p + "attention.sliding_window_pattern";
+    c.swa_layers.assign(static_cast<size_t>(c.n_layer), 0);
+    if (const std::vector<int32_t> flags = g.get_int_array(pattern_key); !flags.empty()) {
+        if (flags.size() != static_cast<size_t>(c.n_layer)) {
+            throw std::runtime_error(pattern_key + " has " + std::to_string(flags.size()) + " entries for " +
+                                     std::to_string(c.n_layer) + " layers");
+        }
+        for (size_t i = 0; i < flags.size(); ++i) c.swa_layers[i] = flags[i] != 0 ? 1 : 0;
+    } else {
+        const int64_t period = g.get_int(pattern_key).value_or(4);
+        if (period < 0) throw std::runtime_error("invalid metadata " + pattern_key);
+        for (int il = 0; il < c.n_layer; ++il) {
+            c.swa_layers[static_cast<size_t>(il)] = period == 0 || il % period < period - 1 ? 1 : 0;
+        }
+    }
+
+    const auto scale = g.get_float(p + "logit_scale");
+    if (!scale || !(*scale > 0.0) || !std::isfinite(*scale)) throw std::runtime_error("missing or invalid metadata " + p + "logit_scale");
+    c.logit_scale = static_cast<float>(*scale);
+    const double cap = g.get_float(p + "final_logit_softcapping").value_or(0.0);
+    if (!(cap >= 0.0) || !std::isfinite(cap)) throw std::runtime_error("invalid metadata " + p + "final_logit_softcapping");
+    c.final_logit_softcap = static_cast<float>(cap);
+    // Only the sliding-window layers rotate, at their own base when given.
+    if (const auto base = g.get_float(p + "rope.freq_base_swa"); base && *base > 0.0) c.rope_base = static_cast<float>(*base);
+}
+
 void Model::load_tensors() {
     const GgufFile& g = *gguf_;
     ModelConfig& c = config_;
@@ -116,13 +159,14 @@ void Model::load_tensors() {
         }
         if (!t->supported()) {
             throw std::runtime_error("tensor " + name + " has type " + ggml_type_name(t->raw_type) +
-                                     "; Fenrir supports F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 and Q6_K");
+                                     "; Fenrir supports F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, "
+                                     "IQ3_XXS, IQ3_S and IQ2_S");
         }
         return t;
     };
     const auto matrix = [&](const std::string& name, int64_t cols, int64_t rows) {
         const GgufTensor* t = get(name, true);
-        if (t->n_dims != 2 || t->ne[0] != cols || (rows > 0 && t->ne[1] != rows)) {
+        if (!t->is_matrix() || t->ne[0] != cols || (rows > 0 && t->ne[1] != rows)) {
             throw std::runtime_error("tensor " + name + " has shape " + shape_string(*t) + ", expected [" +
                                      std::to_string(cols) + ", " + std::to_string(rows) + "]");
         }
@@ -154,6 +198,7 @@ void Model::load_tensors() {
                                  std::to_string(c.n_vocab) + " rows");
     }
 
+    const bool muse = c.arch == Arch::MuseGlimmer;
     layers_.resize(static_cast<size_t>(c.n_layer));
     for (int i = 0; i < c.n_layer; ++i) {
         const std::string b = "blk." + std::to_string(i) + ".";
@@ -171,7 +216,23 @@ void Model::load_tensors() {
         l.w_gate = matrix(b + "ffn_gate.weight", c.n_embd, c.n_ff);
         l.w_up = matrix(b + "ffn_up.weight", c.n_embd, c.n_ff);
         l.w_down = matrix(b + "ffn_down.weight", c.n_ff, c.n_embd);
+        if (muse) {
+            l.q_norm = vector(b + "attn_q_norm.weight", c.head_dim, true);
+            l.k_norm = vector(b + "attn_k_norm.weight", c.head_dim, true);
+            l.attn_gate = matrix(b + "attn_gate.weight", c.n_embd, c.q_dim());
+            l.post_attn_norm = vector(b + "post_attention_norm.weight", c.n_embd, true);
+            l.post_ffn_norm = vector(b + "post_ffw_norm.weight", c.n_embd, true);
+        }
     }
+}
+
+std::vector<const GgufTensor*> LayerWeights::tensors() const {
+    std::vector<const GgufTensor*> out;
+    for (const GgufTensor* t : {attn_norm, wq, wk, wv, wo, bq, bk, bv, bo, q_norm, k_norm, attn_gate, post_attn_norm,
+                                ffn_norm, w_gate, w_up, w_down, post_ffn_norm}) {
+        if (t != nullptr) out.push_back(t);
+    }
+    return out;
 }
 
 void Model::embed(const int32_t* tokens, int n, float* out) const {
@@ -209,7 +270,14 @@ size_t Model::decode_bytes() const {
     for (const LayerWeights& l : layers_) {
         bytes += l.wq->nbytes + l.wk->nbytes + l.wv->nbytes + l.wo->nbytes;
         bytes += l.w_gate->nbytes + l.w_up->nbytes + l.w_down->nbytes;
+        if (l.attn_gate != nullptr) bytes += l.attn_gate->nbytes;
     }
+    return bytes;
+}
+
+size_t Model::layer_bytes(int il) const {
+    size_t bytes = 0;
+    for (const GgufTensor* t : layers_.at(static_cast<size_t>(il)).tensors()) bytes += t->nbytes;
     return bytes;
 }
 

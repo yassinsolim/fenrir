@@ -25,7 +25,11 @@ enum class GpuFormat {
 };
 
 const char* gpu_format_name(GpuFormat f);
-// The lossless GPU format for a GGUF type (F32 is stored as F16).
+// True when `t` has a GPU layout (K-quants other than Q6_K and the IQ
+// formats run on the CPU backend only).
+bool gpu_format_supported(GgmlType t);
+// The lossless GPU format for a GGUF type (F32 is stored as F16). Throws
+// std::invalid_argument for types without one.
 GpuFormat gpu_format_for(GgmlType t);
 // True when the Q8A layout needs the min term (Q4_1 / Q5_1 sources).
 bool gpu_format_has_min(GgmlType t);

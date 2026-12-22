@@ -21,6 +21,11 @@ CharClass classify(uint32_t cp);
 // Other; the Qwen 3.5 family pre-tokenizer groups them with letters.
 bool is_mark(uint32_t cp);
 
+// \p{Ll} (lowercase letters) and \p{Lu} or \p{Lt} (uppercase and titlecase
+// letters); the GPT-4o pre-tokenizer splits words where the case changes.
+bool is_lowercase(uint32_t cp);
+bool is_uppercase(uint32_t cp);
+
 // Decodes the UTF-8 sequence at s[pos] and advances `pos`. An invalid or
 // truncated sequence decodes as U+FFFD and consumes one byte.
 uint32_t decode_utf8(std::string_view s, size_t& pos);

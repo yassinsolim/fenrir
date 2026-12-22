@@ -36,12 +36,17 @@ bool uses_quantized_activations(GgmlType t);
 float vec_dot(GgmlType t, const void* w_row, int64_t k, const float* x, const int8_t* xq, const float* xd,
               const float* xs);
 
+// The portable C++ kernels vec_dot() runs where ARM64 dotprod is unavailable,
+// callable on every host so tests can check them against the NEON paths.
+float vec_dot_portable(GgmlType t, const void* w_row, int64_t k, const float* x, const int8_t* xq, const float* xd,
+                       const float* xs);
+
 // y[t][m] = dot(W row m, x[t]) (+ bias[m]) for t < n_tokens and every row of
 // `w` (ne[0] = K, ne[1] = M). `xq` must hold `x` quantized.
 void matmul(const GgufTensor& w, const float* x, const QuantizedRows& xq, int n_tokens, float* y, const float* bias,
             ThreadPool& pool);
 
-// out = x / rms(x) * w
+// out = x / rms(x) * w (w may be null: no weight). `out` may alias `x`.
 void rmsnorm(const float* x, const float* w, float* out, int64_t n, float eps);
 
 // Rotates the first n_rot dims of each head of one token in place.
@@ -52,10 +57,12 @@ void rope(float* x, int n_heads, int head_dim, int n_rot, RopeStyle style, const
 void swiglu(const float* gate, const float* up, float* out, int64_t n);
 
 // Softmax attention of one query head over n_keys cached positions. Key and
-// value rows are fp16 with `stride` elements between consecutive positions.
-// `scores` must hold n_keys floats.
+// value rows are fp16 with `stride` elements between consecutive slots; key j
+// lives in slot (first + j) % ring, so a sliding window can wrap around a
+// ring buffer (first = 0 and ring >= n_keys for a plain cache). `scores`
+// must hold n_keys floats.
 void attention_head(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int64_t stride, int head_dim,
-                    int n_keys, float scale, float* scores, float* out);
+                    int first, int n_keys, int ring, float scale, float* scores, float* out);
 
 int32_t argmax(const float* x, int64_t n);
 

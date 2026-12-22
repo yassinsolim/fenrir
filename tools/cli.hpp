@@ -22,7 +22,9 @@ struct CommonArgs {
 };
 
 inline const char* kCommonUsage =
-    "  -m, --model PATH       GGUF model file (llama / qwen2; Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q6_K, F16, F32)\n"
+    "  -m, --model PATH       GGUF model file (llama / qwen2 / muse-glimmer; Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,\n"
+    "                         Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ3_S, IQ2_S, F16, F32; K-quant and IQ models run\n"
+    "                         on the CPU, memory-mapped and streamed from storage when RAM is short)\n"
     "                         or .basalt pack (Qwen4 MoE, STQ-PAIR1 experts streamed from storage; CPU)\n"
     "  --backend NAME         opencl | cpu (default: opencl on Android, cpu elsewhere)\n"
     "  -c, --ctx N            KV cache context length (default: 4096; 0 = trained length, at most 4096)\n"

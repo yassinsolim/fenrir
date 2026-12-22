@@ -44,6 +44,7 @@ add_library(fenrir_core STATIC
     src/engine/transformer.cpp
     src/server/http.cpp
     src/server/json.cpp
+    src/server/openai.cpp
     src/server/web_ui.cpp
 )
 target_include_directories(fenrir_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -83,7 +84,7 @@ if(FENRIR_BUILD_TESTS)
     if(NOT CMAKE_CROSSCOMPILING)
         enable_testing()
     endif()
-    foreach(test_name test_gguf_tokenizer test_parity test_stq)
+    foreach(test_name test_chat test_gguf_tokenizer test_parity test_stq)
         fenrir_executable(${test_name} tests/${test_name}.cpp)
         if(NOT CMAKE_CROSSCOMPILING)
             add_test(NAME ${test_name} COMMAND ${test_name})

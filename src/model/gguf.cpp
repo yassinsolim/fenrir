@@ -209,13 +209,18 @@ std::unique_ptr<GgufFile> GgufFile::open(const std::string& path) {
         ::close(fd);
         fail(path, "file too small");
     }
+    // Demand-paged, no MAP_POPULATE: weights enter the page cache as they are
+    // read and stay reclaimable, so a model larger than RAM can stream.
     void* map = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-    const int map_err = errno;
-    ::close(fd);
-    if (map == MAP_FAILED) throw std::runtime_error("cannot mmap " + path + ": " + std::strerror(map_err));
+    if (map == MAP_FAILED) {
+        const int map_err = errno;
+        ::close(fd);
+        throw std::runtime_error("cannot mmap " + path + ": " + std::strerror(map_err));
+    }
 
     std::unique_ptr<GgufFile> file(new GgufFile());
     file->path_ = path;
+    file->fd_ = fd;
     file->base_ = static_cast<const uint8_t*>(map);
     file->size_ = size;
     file->parse();
@@ -224,6 +229,7 @@ std::unique_ptr<GgufFile> GgufFile::open(const std::string& path) {
 
 GgufFile::~GgufFile() {
     if (base_ != nullptr) munmap(const_cast<uint8_t*>(base_), size_);
+    if (fd_ >= 0) ::close(fd_);
 }
 
 void GgufFile::parse() {
@@ -359,12 +365,28 @@ void GgufFile::prefetch() const {
     madvise(const_cast<uint8_t*>(base_), size_, MADV_WILLNEED);
 }
 
+void GgufFile::prefetch(const void* ptr, size_t n) const {
+    if (n == 0) return;
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t first = begin / page * page;
+    const uintptr_t last = (begin + n + page - 1) / page * page;
+    madvise(reinterpret_cast<void*>(first), last - first, MADV_WILLNEED);
+}
+
 void GgufFile::release_pages(const void* ptr, size_t n) const {
+    // Whole pages inside the range only: neighbouring tensors keep theirs.
     const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     const uintptr_t begin = reinterpret_cast<uintptr_t>(ptr);
     const uintptr_t first = (begin + page - 1) / page * page;
     const uintptr_t last = (begin + n) / page * page;
-    if (last > first) madvise(reinterpret_cast<void*>(first), last - first, MADV_DONTNEED);
+    if (last <= first) return;
+    madvise(reinterpret_cast<void*>(first), last - first, MADV_DONTNEED);
+#if defined(__linux__)
+    // Unmapped clean pages leave the page cache too instead of waiting for reclaim.
+    const auto offset = static_cast<off_t>(first - reinterpret_cast<uintptr_t>(base_));
+    posix_fadvise(fd_, offset, static_cast<off_t>(last - first), POSIX_FADV_DONTNEED);
+#endif
 }
 
 }  // namespace fenrir

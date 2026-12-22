@@ -40,22 +40,48 @@ const ByteAlphabet& byte_alphabet() {
 // positions outside the current segment.
 enum : uint8_t { kLetter = 0, kNumber = 1, kSpace = 2, kOther = 3, kNone = 4 };
 
+// Letter-case sets of the GPT-4o word rules.
+enum : uint8_t {
+    kCaseUpper = 1,  // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
+    kCaseLower = 2,  // [\p{Ll}\p{Lm}\p{Lo}\p{M}]
+};
+
 struct CodepointText {
     std::vector<uint32_t> cps;
     std::vector<uint8_t> classes;
+    std::vector<uint8_t> cases;   // kCaseUpper | kCaseLower bits (with_cases only)
     std::vector<size_t> offsets;  // byte offset of each code point, plus the total length
 
     // `marks_are_letters`: classify \p{M} as a letter, which turns the Qwen2
     // rules into the Qwen 3.5 ones ([\p{L}\p{M}]+ runs, marks never punctuation).
-    CodepointText(std::string_view text, bool marks_are_letters) {
+    // `with_cases`: also fill `cases` for the GPT-4o rules.
+    CodepointText(std::string_view text, bool marks_are_letters, bool with_cases) {
         cps.reserve(text.size());
         offsets.reserve(text.size() + 1);
+        if (with_cases) cases.reserve(text.size());
         for (size_t pos = 0; pos < text.size();) {
             offsets.push_back(pos);
             const uint32_t cp = unicode::decode_utf8(text, pos);
             cps.push_back(cp);
             uint8_t cl = static_cast<uint8_t>(unicode::classify(cp));
-            if (marks_are_letters && cl == kOther && unicode::is_mark(cp)) cl = kLetter;
+            const bool mark = cl == kOther && unicode::is_mark(cp);
+            if (with_cases) {
+                uint8_t c = 0;
+                if (mark) {
+                    c = kCaseUpper | kCaseLower;
+                } else if (cl == kLetter) {
+                    // Lu/Lt are upper only, Ll lower only, Lm/Lo both.
+                    if (unicode::is_lowercase(cp)) {
+                        c = kCaseLower;
+                    } else if (unicode::is_uppercase(cp)) {
+                        c = kCaseUpper;
+                    } else {
+                        c = kCaseUpper | kCaseLower;
+                    }
+                }
+                cases.push_back(c);
+            }
+            if (marks_are_letters && mark) cl = kLetter;
             classes.push_back(cl);
         }
         offsets.push_back(text.size());
@@ -184,6 +210,104 @@ void split_llama3(const CodepointText& t, size_t begin, size_t end, size_t max_d
     }
 }
 
+// GPT-4o (o200k), applied as an ordered alternation at each position:
+//   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+//  |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+//  |\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+void split_gpt4o(const CodepointText& t, size_t begin, size_t end, std::vector<size_t>& ends) {
+    constexpr size_t kNoMatch = static_cast<size_t>(-1);
+    auto cls = [&](size_t i) -> uint8_t { return i < end ? t.classes[i] : kNone; };
+    auto cp = [&](size_t i) -> uint32_t { return i < end ? t.cps[i] : 0xFFFFFFFFu; };
+    auto upper = [&](size_t i) { return i < end && (t.cases[i] & kCaseUpper) != 0; };
+    auto lower = [&](size_t i) { return i < end && (t.cases[i] & kCaseLower) != 0; };
+    auto lower_ascii = [&](size_t i) -> uint32_t {
+        const uint32_t c = cp(i);
+        return (c >= 'A' && c <= 'Z') ? c + 32 : c;
+    };
+    // (?i:'s|'t|'re|'ve|'m|'ll|'d) at i: its length, or 0.
+    auto contraction = [&](size_t i) -> size_t {
+        if (cp(i) != '\'') return 0;
+        const uint32_t a = lower_ascii(i + 1);
+        if (a == 's' || a == 't' || a == 'm' || a == 'd') return 2;
+        const uint32_t b = lower_ascii(i + 2);
+        return (a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l') ? 3 : 0;
+    };
+    // Upper*Lower+ from p with the regex's backtracking: the longest upper run
+    // when a lower letter follows it, else the run cut after its last
+    // caseless (upper and lower) character.
+    auto upper_then_lower = [&](size_t p) -> size_t {
+        size_t a = p;
+        while (upper(a)) ++a;
+        if (lower(a)) {
+            while (lower(a)) ++a;
+            return a;
+        }
+        for (size_t j = a; j > p; --j) {
+            if (lower(j - 1)) return j;
+        }
+        return kNoMatch;
+    };
+    // Upper+Lower* from p.
+    auto upper_run = [&](size_t p) -> size_t {
+        size_t a = p;
+        while (upper(a)) ++a;
+        if (a == p) return kNoMatch;
+        while (lower(a)) ++a;
+        return a;
+    };
+    size_t pos = begin;
+    while (pos < end) {
+        const uint32_t c = t.cps[pos];
+        const uint8_t cl = t.classes[pos];
+        const bool prefix = c != '\r' && c != '\n' && cl != kLetter && cl != kNumber;
+        size_t e = prefix ? upper_then_lower(pos + 1) : kNoMatch;
+        if (e == kNoMatch) e = upper_then_lower(pos);
+        if (e == kNoMatch && prefix) e = upper_run(pos + 1);
+        if (e == kNoMatch) e = upper_run(pos);
+        if (e != kNoMatch) {
+            pos = e + contraction(e);
+            ends.push_back(pos);
+            continue;
+        }
+        if (cl == kNumber) {
+            const size_t first = pos;
+            while (cls(pos) == kNumber && pos - first < 3) ++pos;
+            ends.push_back(pos);
+            continue;
+        }
+        size_t o = kNoMatch;
+        if (c == ' ' && cls(pos + 1) == kOther) {
+            o = pos + 1;
+        } else if (cl == kOther) {
+            o = pos;
+        }
+        if (o != kNoMatch) {
+            while (cls(o) == kOther) ++o;
+            while (cp(o) == '\r' || cp(o) == '\n' || cp(o) == '/') ++o;
+            pos = o;
+            ends.push_back(pos);
+            continue;
+        }
+        size_t n_space = 0;
+        size_t last_newline_end = 0;
+        while (cls(pos + n_space) == kSpace) {
+            const uint32_t w = t.cps[pos + n_space];
+            if (w == '\r' || w == '\n') last_newline_end = pos + n_space + 1;
+            ++n_space;
+        }
+        if (last_newline_end > 0) {  // \s*[\r\n]+
+            pos = last_newline_end;
+        } else if (n_space > 1 && pos + n_space < end) {  // \s+(?!\S)
+            pos += n_space - 1;
+        } else if (n_space > 0) {  // \s+
+            pos += n_space;
+        } else {
+            ++pos;
+        }
+        ends.push_back(pos);
+    }
+}
+
 uint64_t merge_key(int32_t left, int32_t right) {
     return (static_cast<uint64_t>(static_cast<uint32_t>(left)) << 32) | static_cast<uint32_t>(right);
 }
@@ -241,6 +365,11 @@ Tokenizer Tokenizer::from_gguf(const GgufFile& gguf) {
             tk.pre_split_ = PreSplit::Llama3;
         } else if (pre == "qwen2" || pre == "deepseek-r1-qwen" || pre == "megrez") {
             tk.pre_split_ = PreSplit::Qwen2;
+        } else if (pre == "gpt-4o" || pre == "llama4" || pre == "kanana2" || pre == "talkie") {
+            tk.pre_split_ = PreSplit::Gpt4o;
+        } else if (pre == "inkling2") {  // Muse Glimmer: GPT-4o splitting, whole-word vocabulary hits skip merges
+            tk.pre_split_ = PreSplit::Gpt4o;
+            tk.ignore_merges_ = true;
         } else if (pre == "smollm" || pre == "starcoder" || pre == "refact" || pre == "command-r" ||
                    pre == "codeshell" || pre == "exaone" || pre == "minerva") {
             tk.pre_split_ = PreSplit::DigitsGpt2;
@@ -499,7 +628,7 @@ void Tokenizer::encode_spm(std::string_view raw, std::vector<int32_t>& out) cons
 }
 
 void Tokenizer::encode_bpe(std::string_view text, std::vector<int32_t>& out) const {
-    const CodepointText cpt(text, pre_split_ == PreSplit::Qwen35);
+    const CodepointText cpt(text, pre_split_ == PreSplit::Qwen35, pre_split_ == PreSplit::Gpt4o);
     const size_t n = cpt.size();
     std::vector<size_t> ends;
     ends.reserve(n / 3 + 1);
@@ -524,6 +653,9 @@ void Tokenizer::encode_bpe(std::string_view text, std::vector<int32_t>& out) con
         case PreSplit::Qwen2:
         case PreSplit::Qwen35:
             split_llama3(cpt, 0, n, 1, ends);
+            break;
+        case PreSplit::Gpt4o:
+            split_gpt4o(cpt, 0, n, ends);
             break;
     }
     size_t prev = 0;

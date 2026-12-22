@@ -78,20 +78,33 @@ std::vector<double> ref_matvec(const GgufTensor& w, const double* x, const GgufT
     return y;
 }
 
-// Independent FP64 Llama/Qwen2 forward pass; returns the last token's logits.
+// Independent FP64 Llama / Qwen2 / Muse Glimmer forward pass; returns the
+// last token's logits. Muse Glimmer adds a weightless embedding RMSNorm,
+// per-head Q/K RMSNorm, RoPE on the sliding-window layers only (which attend
+// to the last n_swa positions), a sigmoid output gate on the attention,
+// RMSNorms (eps 1e-8) on both block outputs, and a scaled, tanh-softcapped
+// lm_head.
 std::vector<double> reference_logits(const Model& model, const std::vector<int32_t>& tokens) {
     const ModelConfig& c = model.config();
+    const bool muse = c.arch == Arch::MuseGlimmer;
     const int d = c.n_embd, hd = c.head_dim, qd = c.q_dim(), ff = c.n_ff;
     const int group = c.n_head / c.n_head_kv;
     const GgufTensor* freq_factors = model.gguf().find_tensor("rope_freqs.weight");
     const auto f32 = [](const GgufTensor* t) { return reinterpret_cast<const float*>(t->data); };
-    const auto rmsnorm = [&](const std::vector<double>& x, const GgufTensor* w) {
+    const auto rmsnorm = [](const std::vector<double>& x, const float* w, double eps) {
         double ss = 0.0;
         for (double v : x) ss += v * v;
-        const double s = 1.0 / std::sqrt(ss / d + c.rms_eps);
+        const double s = 1.0 / std::sqrt(ss / static_cast<double>(x.size()) + eps);
         std::vector<double> y(x.size());
-        for (size_t i = 0; i < x.size(); ++i) y[i] = x[i] * s * f32(w)[i];
+        for (size_t i = 0; i < x.size(); ++i) y[i] = x[i] * s * (w != nullptr ? w[i] : 1.0f);
         return y;
+    };
+    const auto head_norm = [&](std::vector<double>& v, int n_heads, const GgufTensor* w) {
+        for (int h = 0; h < n_heads; ++h) {
+            const std::vector<double> head(v.begin() + h * hd, v.begin() + (h + 1) * hd);
+            const std::vector<double> y = rmsnorm(head, f32(w), c.rms_eps);
+            std::copy(y.begin(), y.end(), v.begin() + h * hd);
+        }
     };
     const auto rope = [&](std::vector<double>& v, int n_heads, int pos) {
         const int half = c.n_rot / 2;
@@ -114,48 +127,70 @@ std::vector<double> reference_logits(const Model& model, const std::vector<int32
     for (size_t p = 0; p < tokens.size(); ++p) {
         model.embed(&tokens[p], 1, emb.data());
         std::vector<double> h(emb.begin(), emb.end());
+        if (muse) h = rmsnorm(h, nullptr, c.rms_eps);
         for (int il = 0; il < c.n_layer; ++il) {
             const LayerWeights& l = model.layers()[static_cast<size_t>(il)];
-            std::vector<double> xn = rmsnorm(h, l.attn_norm);
+            const bool swa = muse && c.swa_layers[static_cast<size_t>(il)] != 0;
+            std::vector<double> xn = rmsnorm(h, f32(l.attn_norm), c.rms_eps);
             std::vector<double> q = ref_matvec(*l.wq, xn.data(), l.bq);
             std::vector<double> k = ref_matvec(*l.wk, xn.data(), l.bk);
             std::vector<double> v = ref_matvec(*l.wv, xn.data(), l.bv);
-            rope(q, c.n_head, static_cast<int>(p));
-            rope(k, c.n_head_kv, static_cast<int>(p));
+            if (muse) {
+                head_norm(q, c.n_head, l.q_norm);
+                head_norm(k, c.n_head_kv, l.k_norm);
+            }
+            if (!muse || swa) {
+                rope(q, c.n_head, static_cast<int>(p));
+                rope(k, c.n_head_kv, static_cast<int>(p));
+            }
             kc[static_cast<size_t>(il)].push_back(k);
             vc[static_cast<size_t>(il)].push_back(v);
+            // Sliding-window layers see the positions j with p - j < n_swa.
+            const size_t first = swa && p + 1 > static_cast<size_t>(c.n_swa) ? p + 1 - static_cast<size_t>(c.n_swa) : 0;
             std::vector<double> att(static_cast<size_t>(qd), 0.0);
             for (int head = 0; head < c.n_head; ++head) {
                 const int kvh = head / group;
-                std::vector<double> scores(p + 1);
+                std::vector<double> scores(p + 1 - first);
                 double mx = -1e300;
-                for (size_t j = 0; j <= p; ++j) {
+                for (size_t j = first; j <= p; ++j) {
                     double s = 0.0;
                     for (int e = 0; e < hd; ++e) s += q[static_cast<size_t>(head * hd + e)] * kc[static_cast<size_t>(il)][j][static_cast<size_t>(kvh * hd + e)];
-                    scores[j] = s / std::sqrt(static_cast<double>(hd));
-                    mx = std::max(mx, scores[j]);
+                    scores[j - first] = s / std::sqrt(static_cast<double>(hd));
+                    mx = std::max(mx, scores[j - first]);
                 }
                 double sum = 0.0;
                 for (double& s : scores) sum += (s = std::exp(s - mx));
-                for (size_t j = 0; j <= p; ++j) {
+                for (size_t j = first; j <= p; ++j) {
                     for (int e = 0; e < hd; ++e) {
-                        att[static_cast<size_t>(head * hd + e)] += scores[j] / sum * vc[static_cast<size_t>(il)][j][static_cast<size_t>(kvh * hd + e)];
+                        att[static_cast<size_t>(head * hd + e)] += scores[j - first] / sum * vc[static_cast<size_t>(il)][j][static_cast<size_t>(kvh * hd + e)];
                     }
                 }
             }
-            const std::vector<double> o = ref_matvec(*l.wo, att.data(), l.bo);
+            if (muse) {
+                const std::vector<double> gate = ref_matvec(*l.attn_gate, xn.data());
+                for (size_t i = 0; i < att.size(); ++i) att[i] *= 1.0 / (1.0 + std::exp(-gate[i]));
+            }
+            std::vector<double> o = ref_matvec(*l.wo, att.data(), l.bo);
+            if (muse) o = rmsnorm(o, f32(l.post_attn_norm), 1e-8);
             for (int i = 0; i < d; ++i) h[static_cast<size_t>(i)] += o[static_cast<size_t>(i)];
-            xn = rmsnorm(h, l.ffn_norm);
+            xn = rmsnorm(h, f32(l.ffn_norm), c.rms_eps);
             const std::vector<double> g = ref_matvec(*l.w_gate, xn.data());
             const std::vector<double> u = ref_matvec(*l.w_up, xn.data());
             std::vector<double> a(static_cast<size_t>(ff));
             for (size_t i = 0; i < a.size(); ++i) a[i] = g[i] / (1.0 + std::exp(-g[i])) * u[i];
-            const std::vector<double> dn = ref_matvec(*l.w_down, a.data());
+            std::vector<double> dn = ref_matvec(*l.w_down, a.data());
+            if (muse) dn = rmsnorm(dn, f32(l.post_ffn_norm), 1e-8);
             for (int i = 0; i < d; ++i) h[static_cast<size_t>(i)] += dn[static_cast<size_t>(i)];
         }
         if (p + 1 == tokens.size()) {
-            const std::vector<double> xn = rmsnorm(h, &model.output_norm());
+            const std::vector<double> xn = rmsnorm(h, f32(&model.output_norm()), c.rms_eps);
             logits = ref_matvec(model.output(), xn.data());
+            if (muse) {
+                for (double& z : logits) {
+                    z *= c.logit_scale;
+                    if (c.final_logit_softcap > 0.0f) z = c.final_logit_softcap * std::tanh(z / c.final_logit_softcap);
+                }
+            }
         }
     }
     return logits;
@@ -182,6 +217,11 @@ int32_t argmax_d(const std::vector<double>& v) {
     return static_cast<int32_t>(std::max_element(v.begin(), v.end()) - v.begin());
 }
 
+constexpr GgmlType kAllTypes[] = {GgmlType::Q4_0, GgmlType::Q4_1,    GgmlType::Q5_0,  GgmlType::Q5_1,
+                                  GgmlType::Q8_0, GgmlType::Q4_K,    GgmlType::Q5_K,  GgmlType::Q6_K,
+                                  GgmlType::IQ3_XXS, GgmlType::IQ3_S, GgmlType::IQ2_S, GgmlType::F16,
+                                  GgmlType::F32};
+
 }  // namespace
 
 TEST_CASE("cpu: Q4_0 sdot GEMV matches FP64 at Llama-3.2-3B FFN geometry") {
@@ -205,8 +245,7 @@ TEST_CASE("cpu: every weight type agrees with dequantize-then-dot") {
     ThreadPool pool(3);
     const int64_t k = 512, m = 96;
     const int n_tok = 3;
-    for (const GgmlType type : {GgmlType::Q4_0, GgmlType::Q4_1, GgmlType::Q5_0, GgmlType::Q5_1, GgmlType::Q8_0,
-                                GgmlType::Q6_K, GgmlType::F16, GgmlType::F32}) {
+    for (const GgmlType type : kAllTypes) {
         const std::vector<uint8_t> data = random_tensor(type, k, m, rng, 0.1f);
         const GgufTensor w = view_tensor("w", type, k, m, data);
         const std::vector<float> x = random_vector(static_cast<size_t>(k * n_tok), rng);
@@ -223,6 +262,52 @@ TEST_CASE("cpu: every weight type agrees with dequantize-then-dot") {
             expect(compare(y.data() + t * m, ref.data(), static_cast<size_t>(m)), exact ? 1e-5 : 2e-2,
                    exact ? 0.9999999 : 0.9999, std::string(ggml_type_name(type)) + " token " + std::to_string(t));
         }
+    }
+}
+
+TEST_CASE("cpu: K-quant and IQ GEMV matches FP64 at Muse Glimmer 1.5 shapes, rows split across threads") {
+    std::mt19937 rng(21);
+    ThreadPool pool(4);
+    // d_model 6656 (26 super-blocks per row) into the 4096-wide attention
+    // and gate projections, ffn 19968 into d_model, with the real model's types.
+    const struct {
+        GgmlType type;
+        int64_t k, m;
+    } shapes[] = {{GgmlType::Q4_K, 6656, 512}, {GgmlType::Q5_K, 6656, 256}, {GgmlType::IQ3_XXS, 6656, 512},
+                  {GgmlType::IQ2_S, 6656, 512}, {GgmlType::IQ3_S, 19968, 96}};
+    for (const auto& sh : shapes) {
+        const std::vector<uint8_t> data = random_tensor(sh.type, sh.k, sh.m, rng, 0.05f);
+        const GgufTensor w = view_tensor("w", sh.type, sh.k, sh.m, data);
+        const std::vector<float> x = random_vector(static_cast<size_t>(sh.k), rng);
+        const std::vector<double> xd(x.begin(), x.end());
+        const std::vector<double> ref = ref_matvec(w, xd.data());
+        cpu::QuantizedRows xq;
+        xq.quantize(x.data(), 1, sh.k, nullptr);
+        std::vector<float> y(static_cast<size_t>(sh.m));
+        cpu::matmul(w, x.data(), xq, 1, y.data(), nullptr, pool);
+        expect(compare(y.data(), ref.data(), y.size()), 2e-2, 0.9999,
+               std::string(ggml_type_name(sh.type)) + " " + std::to_string(sh.m) + "x" + std::to_string(sh.k) + " vs FP64");
+    }
+}
+
+TEST_CASE("cpu: NEON dot kernels equal the portable kernels for every weight type") {
+    std::mt19937 rng(9);
+    const int64_t k = 1024, m = 24;
+    for (const GgmlType type : kAllTypes) {
+        const std::vector<uint8_t> data = random_tensor(type, k, m, rng, 0.1f);
+        const GgufTensor w = view_tensor("w", type, k, m, data);
+        const std::vector<float> x = random_vector(static_cast<size_t>(k), rng);
+        cpu::QuantizedRows xq;
+        xq.quantize(x.data(), 1, k, nullptr);
+        std::vector<float> fast(static_cast<size_t>(m));
+        std::vector<double> portable(static_cast<size_t>(m));
+        for (int64_t r = 0; r < m; ++r) {
+            fast[static_cast<size_t>(r)] = cpu::vec_dot(type, w.row(r), k, x.data(), xq.q_row(0), xq.d_row(0), xq.s_row(0));
+            portable[static_cast<size_t>(r)] =
+                cpu::vec_dot_portable(type, w.row(r), k, x.data(), xq.q_row(0), xq.d_row(0), xq.s_row(0));
+        }
+        expect(compare(fast.data(), portable.data(), fast.size()), 1e-5, 0.9999999,
+               std::string(ggml_type_name(type)) + " vec_dot vs portable");
     }
 }
 
@@ -282,7 +367,8 @@ TEST_CASE("cpu: rmsnorm, rope, swiglu and attention match FP64") {
     const std::vector<float> q = random_vector(hd, rng, 0.5f);
     std::vector<float> scores(keys), out(hd);
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
-    cpu::attention_head(q.data(), kc.data() + hd, vc.data() + hd, stride, hd, keys, scale, scores.data(), out.data());
+    cpu::attention_head(q.data(), kc.data() + hd, vc.data() + hd, stride, hd, 0, keys, keys, scale, scores.data(),
+                        out.data());
     std::vector<double> s(keys), ref_out(hd, 0.0);
     double mx = -1e300, sum = 0.0;
     for (int j = 0; j < keys; ++j) {
@@ -737,6 +823,73 @@ TEST_CASE("model: CPU backend matches the FP64 reference (qwen2, biases, neox, t
     cpu->forward(tokens.data() + 8, 1, 8, logits.data());
     expect(compare(logits.data(), ref.data(), logits.size()), 2e-2, 0.9995, "cpu chunked prefill vs FP64");
     CHECK_EQ(cpu::argmax(logits.data(), static_cast<int64_t>(logits.size())), argmax_d(ref));
+}
+
+TEST_CASE("model: CPU backend matches the FP64 reference (muse-glimmer: SWA ring, QK norm, gate, post norms, softcap)") {
+    TinyModelSpec spec;
+    spec.arch = "muse-glimmer";
+    spec.n_embd = 512;
+    spec.n_layer = 4;
+    spec.n_ff = 768;
+    spec.n_head = 4;
+    spec.n_head_kv = 2;
+    spec.head_dim = 64;  // q_dim 256 != n_embd, like the real model's 4096 vs 6656
+    // The real model's formats (Q4_K token_embd and output), cycled so every
+    // layer mixes them differently.
+    spec.embd_type = GgmlType::Q4_K;
+    spec.output_type = GgmlType::Q4_K;
+    spec.layer_types = {GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q4_K, GgmlType::IQ3_S, GgmlType::IQ2_S,
+                        GgmlType::IQ2_S, GgmlType::IQ3_S, GgmlType::IQ3_XXS, GgmlType::Q6_K};
+    spec.n_swa = 5;
+    spec.swa_pattern = {true, true, true, false};
+    spec.logit_scale = 0.25f;
+    spec.softcap = 3.0f;
+    spec.seed = 1234;
+    const std::string path = temp_path("tiny-muse-glimmer.gguf");
+    write_tiny_model(path, spec);
+    const auto model = Model::load(path);
+    const ModelConfig& c = model->config();
+    CHECK(c.arch == Arch::MuseGlimmer);
+    CHECK_EQ(c.n_swa, 5);
+    CHECK(c.is_swa(0) && c.is_swa(2) && !c.is_swa(3));
+    CHECK(c.has_rope(1) && !c.has_rope(3));
+    CHECK(c.embed_norm);
+    CHECK_NEAR(c.logit_scale, 0.25, 0.0);
+    CHECK_NEAR(c.final_logit_softcap, 3.0, 0.0);
+    CHECK_EQ(c.q_dim(), 256);
+
+    // 30 tokens: the 5-token window slides far past the 9-slot ring of the
+    // sliding-window layers (n_swa + max_batch).
+    const std::vector<int32_t> tokens = random_tokens(30, c.n_vocab, 17);
+    const std::vector<int32_t> prompt(tokens.begin(), tokens.begin() + 24);
+    const std::vector<double> ref_prompt = reference_logits(*model, prompt);
+    const std::vector<double> ref = reference_logits(*model, tokens);
+
+    BackendOptions bo;
+    bo.n_ctx = 64;
+    bo.max_batch = 4;
+    bo.n_threads = 3;
+    const auto cpu = create_backend(BackendKind::Cpu, *model, bo);
+    std::vector<float> logits(static_cast<size_t>(c.n_vocab));
+    for (int pos = 0; pos < 24; pos += 4) cpu->forward(prompt.data() + pos, 4, pos, pos + 4 == 24 ? logits.data() : nullptr);
+    // Tighter than the other model tests: an attention that ignored the
+    // window, or a missing gate, lands outside these bounds.
+    expect(compare(logits.data(), ref_prompt.data(), logits.size()), 8e-3, 0.99999, "cpu chunked prefill vs FP64");
+    CHECK_EQ(cpu::argmax(logits.data(), static_cast<int64_t>(logits.size())), argmax_d(ref_prompt));
+    const std::vector<double> prefill(logits.begin(), logits.end());
+    for (int pos = 24; pos < 30; ++pos) cpu->forward(&tokens[static_cast<size_t>(pos)], 1, pos, logits.data());
+    expect(compare(logits.data(), ref.data(), logits.size()), 8e-3, 0.99999, "cpu decode past the window vs FP64");
+    CHECK_EQ(cpu::argmax(logits.data(), static_cast<int64_t>(logits.size())), argmax_d(ref));
+    for (const float z : logits) {
+        if (!(std::fabs(z) < spec.softcap)) fail(__FILE__, __LINE__, "logit outside the softcap");
+    }
+
+    // A wider batch (ring of 21 slots, one pass) gives the same logits as the 4-token chunks.
+    bo.max_batch = 16;
+    const auto wide = create_backend(BackendKind::Cpu, *model, bo);
+    wide->forward(prompt.data(), 16, 0, nullptr);
+    wide->forward(prompt.data() + 16, 8, 16, logits.data());
+    expect(compare(logits.data(), prefill.data(), logits.size()), 1e-6, 0.999999999, "16-token batches vs 4-token batches");
 }
 
 TEST_CASE("model: OpenCL backend matches the FP64 reference (prefill, decode, long context)") {

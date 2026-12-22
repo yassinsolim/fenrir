@@ -2,7 +2,9 @@
 """Regenerates src/model/unicode_tables.inc from Python's unicodedata module.
 
 The tokenizer's pre-tokenizers need the \\p{L} (letter), \\p{N} (number) and
-\\p{M} (mark) general categories for every code point. Run from the repository root:
+\\p{M} (mark) general categories for every code point, plus the letter cases
+(\\p{Ll}, and \\p{Lu} with \\p{Lt}) the GPT-4o splitter distinguishes. Run from
+the repository root:
 
     python3 scripts/gen-unicode-tables.py > src/model/unicode_tables.inc
 """
@@ -41,4 +43,6 @@ print()
 emit("kLetterRanges", ranges(lambda c: c.startswith("L")))
 emit("kNumberRanges", ranges(lambda c: c.startswith("N")))
 emit("kMarkRanges", ranges(lambda c: c.startswith("M")))
+emit("kLowercaseRanges", ranges(lambda c: c == "Ll"))
+emit("kUppercaseRanges", ranges(lambda c: c in ("Lu", "Lt")))
 print("// clang-format on")

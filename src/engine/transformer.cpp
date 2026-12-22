@@ -7,6 +7,7 @@
 #include "basalt/qwen4_engine.hpp"
 #include "common/log.hpp"
 #include "common/timer.hpp"
+#include "opencl/opencl_backend.hpp"
 
 namespace fenrir {
 namespace {
@@ -104,7 +105,14 @@ std::unique_ptr<Transformer> Transformer::load(const TransformerOptions& options
         if (config.n_ctx_train > 0 && bo.n_ctx > config.n_ctx_train) {
             log::warn("--ctx %d exceeds the %d positions %s was trained on", bo.n_ctx, config.n_ctx_train, config.name.c_str());
         }
-        tr->backend_ = create_backend(options.backend, *tr->model_, bo);
+        BackendKind kind = options.backend;
+        if (kind == BackendKind::OpenCL) {
+            if (const std::string why = opencl_unsupported_reason(*tr->model_); !why.empty()) {
+                log::warn("%s; running on the CPU backend", why.c_str());
+                kind = BackendKind::Cpu;
+            }
+        }
+        tr->backend_ = create_backend(kind, *tr->model_, bo);
         tr->tokenizer_ = &tr->model_->tokenizer();
         tr->chat_template_ = ChatTemplate::detect(*tr->model_);
         tr->summary_ = tr->model_->summary();
@@ -172,7 +180,8 @@ GenerationStats Transformer::generate(const std::vector<int32_t>& prompt, const 
             break;
         }
         ++st.n_generated;
-        if (!emitter.push(tokenizer().decode_token(next))) break;
+        const bool control = params.render_special && tokenizer().type(next) == TokenType::Control;
+        if (!emitter.push(control ? tokenizer().text(next) : tokenizer().decode_token(next))) break;
         if (st.n_generated == params.max_tokens || static_cast<int>(cached_.size()) >= n_ctx) break;
         const int32_t token = next;
         next = evaluate(&token, 1, true, &sampler);

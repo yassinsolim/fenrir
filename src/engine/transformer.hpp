@@ -25,6 +25,9 @@ struct GenerationParams {
     SamplerParams sampling;
     std::vector<std::string> stop;  // stop strings; the matched text is not emitted
     bool ignore_eos = false;
+    // Emit control tokens as their text (e.g. "<|message|>") instead of
+    // nothing, for chat formats whose replies they structure.
+    bool render_special = false;
 };
 
 struct GenerationStats {

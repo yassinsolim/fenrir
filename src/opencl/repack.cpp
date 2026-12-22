@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 #include "common/fp16.hpp"
 #include "common/thread_pool.hpp"
@@ -150,6 +151,13 @@ void repack_row(const GgufTensor& t, int64_t src_row, int64_t r, PackedShard& s)
                 }
                 break;
             }
+            case GgmlType::Q4_K:
+            case GgmlType::Q5_K:
+            case GgmlType::IQ3_XXS:
+            case GgmlType::IQ3_S:
+            case GgmlType::IQ2_S:
+                gpu_format_for(t.type);  // throws: no GPU layout
+                break;
         }
     }
 }
@@ -166,6 +174,27 @@ const char* gpu_format_name(GpuFormat f) {
     return "?";
 }
 
+bool gpu_format_supported(GgmlType t) {
+    switch (t) {
+        case GgmlType::Q4_0:
+        case GgmlType::Q4_1:
+        case GgmlType::Q5_0:
+        case GgmlType::Q5_1:
+        case GgmlType::Q8_0:
+        case GgmlType::Q6_K:
+        case GgmlType::F16:
+        case GgmlType::F32:
+            return true;
+        case GgmlType::Q4_K:
+        case GgmlType::Q5_K:
+        case GgmlType::IQ3_XXS:
+        case GgmlType::IQ3_S:
+        case GgmlType::IQ2_S:
+            return false;
+    }
+    return false;
+}
+
 GpuFormat gpu_format_for(GgmlType t) {
     switch (t) {
         case GgmlType::Q4_0: return GpuFormat::Q4_0;
@@ -176,8 +205,15 @@ GpuFormat gpu_format_for(GgmlType t) {
         case GgmlType::Q6_K: return GpuFormat::Q6;
         case GgmlType::F16:
         case GgmlType::F32: return GpuFormat::F16;
+        case GgmlType::Q4_K:
+        case GgmlType::Q5_K:
+        case GgmlType::IQ3_XXS:
+        case GgmlType::IQ3_S:
+        case GgmlType::IQ2_S:
+            break;
     }
-    return GpuFormat::F16;
+    throw std::invalid_argument(std::string("the OpenCL backend has no GPU layout for ") + ggml_type_name(t) +
+                                " weights");
 }
 
 bool gpu_format_has_min(GgmlType t) { return t == GgmlType::Q4_1 || t == GgmlType::Q5_1; }
@@ -193,7 +229,7 @@ size_t packed_bytes(GgmlType t, int64_t k, int64_t rows) {
 }
 
 PackedShard repack_rows(const GgufTensor& t, int64_t row0, int64_t rows, ThreadPool* pool) {
-    if (t.n_dims != 2 || t.ne[0] % kQK != 0) throw std::invalid_argument("repack_rows: " + t.name + " is not a 2-D matrix");
+    if (!t.is_matrix() || t.ne[0] % kQK != 0) throw std::invalid_argument("repack_rows: " + t.name + " is not a 2-D matrix");
     if (row0 < 0 || rows <= 0 || row0 + rows > t.ne[1]) throw std::out_of_range("repack_rows: row range");
     PackedShard s;
     s.format = gpu_format_for(t.type);

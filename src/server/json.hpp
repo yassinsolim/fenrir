@@ -50,6 +50,10 @@ public:
 
     std::string dump() const;
     void dump_to(std::string& out) const;
+    // Python json.dumps style (", " and ": " separators, UTF-8 kept), the
+    // `tojson` filter of Jinja chat templates.
+    std::string dump_spaced() const;
+    void dump_to(std::string& out, bool spaced) const;
 
 private:
     Type type_ = Type::Null;

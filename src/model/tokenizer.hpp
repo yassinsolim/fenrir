@@ -37,6 +37,7 @@ public:
         Llama3,      // Llama 3: case-insensitive contractions, \p{N}{1,3}
         Qwen2,       // Llama3 rules with single digits
         Qwen35,      // Qwen2 rules with \p{M} marks joined to letters (Qwen 3.5 / Qwen4)
+        Gpt4o,       // o200k: words split on letter case, (?i) contraction suffixes, \p{N}{1,3}
     };
 
     static Tokenizer from_gguf(const GgufFile& gguf);

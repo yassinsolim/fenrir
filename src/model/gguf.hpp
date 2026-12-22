@@ -55,6 +55,8 @@ struct GgufTensor {
     size_t nbytes = 0;              // 0 for unsupported types
 
     bool supported() const { return ggml_type_supported(raw_type); }
+    // Two dimensions, possibly written with trailing unit dimensions.
+    bool is_matrix() const { return n_dims >= 2 && ne[2] == 1 && ne[3] == 1; }
     int64_t n_elements() const { return ne[0] * ne[1] * ne[2] * ne[3]; }
     int64_t n_rows() const { return ne[1] * ne[2] * ne[3]; }
     size_t row_bytes() const { return ggml_row_bytes(type, ne[0]); }
@@ -93,8 +95,11 @@ public:
 
     // Hints the kernel to read the whole mapping ahead of first use.
     void prefetch() const;
-    // Drops the resident pages backing [ptr, ptr + n) (they are re-read from
-    // the file on next access). Used after weights are copied to the GPU.
+    // Starts reading the pages backing [ptr, ptr + n) without waiting.
+    void prefetch(const void* ptr, size_t n) const;
+    // Drops the pages backing [ptr, ptr + n) from this mapping and, on Linux,
+    // from the page cache (they are re-read from the file on next access).
+    // Used after weights are copied to the GPU and behind streamed layers.
     void release_pages(const void* ptr, size_t n) const;
 
 private:
@@ -102,6 +107,7 @@ private:
     void parse();
 
     std::string path_;
+    int fd_ = -1;  // kept open for page-cache advice
     const uint8_t* base_ = nullptr;
     size_t size_ = 0;
     uint32_t version_ = 0;

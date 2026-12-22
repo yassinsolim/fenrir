@@ -22,6 +22,8 @@
 #include "common/timer.hpp"
 #include "engine/chat.hpp"
 #include "engine/transformer.hpp"
+#include "server/json.hpp"
+#include "server/openai.hpp"
 
 using namespace fenrir;
 
@@ -37,9 +39,12 @@ void usage() {
                  "  -p, --prompt TEXT      prompt text (one-shot generation)\n"
                  "  -f, --file PATH        read the prompt from a file\n"
                  "  -I, --interactive      interactive chat; -p/-f becomes the first message\n"
-                 "  -n, --n-predict N      tokens to generate (default: 128; chat: 1024 per reply)\n"
-                 "  --chat                 wrap the prompt in the model's chat template\n"
+                 "  -n, --n-predict N      tokens to generate (default: 128; chat: 1024 per reply, until the\n"
+                 "                         context is full for reasoning models)\n"
+                 "  --chat                 wrap the prompt in the model's chat template (reasoning goes to stderr)\n"
                  "  --system TEXT          system message for --chat and interactive chat\n"
+                 "  --reasoning-effort L   low | medium | high | xhigh, for models with a reasoning control\n"
+                 "                         (Muse Glimmer; default: the template's, xhigh)\n"
                  "  --temp T               temperature; 0 = greedy (default: 0.8)\n"
                  "  --top-k N              top-k filter, 0 = off (default: 40)\n"
                  "  --top-p P              nucleus filter, 1 = off (default: 0.95)\n"
@@ -153,13 +158,17 @@ struct SessionTotals {
 
 class ChatRepl {
 public:
-    ChatRepl(Transformer& tr, Palette pal, std::string system, GenerationParams gen, int max_tokens)
+    ChatRepl(Transformer& tr, Palette pal, std::string system, GenerationParams gen, int max_tokens,
+             std::optional<ReasoningEffort> effort)
         : tr_(tr),
           tmpl_(tr.chat_template()),
           pal_(pal),
           system_(std::move(system)),
           gen_(std::move(gen)),
-          max_tokens_(max_tokens) {}
+          max_tokens_(max_tokens),
+          effort_(effort) {
+        gen_.render_special = tmpl_.needs_control_tokens();
+    }
 
     int run(const std::string& first_message) {
         print_header();
@@ -225,7 +234,7 @@ private:
     }
 
     void field(const char* name, const std::string& value) const {
-        std::printf("%s%-9s%s%s\n", pal_.label(), name, pal_.reset(), value.c_str());
+        std::printf("%s%-10s%s%s\n", pal_.label(), name, pal_.reset(), value.c_str());
     }
 
     std::string sampling_summary() const {
@@ -244,10 +253,16 @@ private:
         field("context", strf("%d tokens | template %s | loaded in %.2f s", tr_.backend().n_ctx(), tmpl_.name(),
                                 tr_.load_seconds()));
         field("sampling", sampling_summary());
+        if (tmpl_.supports_reasoning_effort()) field("reasoning", reasoning_summary());
         if (!system_.empty()) field("system", system_);
         rule();
         std::printf("%s/help for commands | end a line with \\ to continue it | Ctrl+C stops a reply | Ctrl+D quits%s\n",
                     pal_.dim(), pal_.reset());
+    }
+
+    std::string reasoning_summary() const {
+        return std::string(effort_ ? reasoning_effort_name(*effort_) : "xhigh (template default)") +
+               " | replies show their reasoning dimmed";
     }
 
     void print_help() const {
@@ -255,12 +270,16 @@ private:
             {"/help", "show this help"},
             {"/clear", "forget the conversation and reset the KV cache"},
             {"/system [TEXT|-]", "show, set or (with -) remove the system prompt"},
+            {"/reasoning [LEVEL]", "show or set the reasoning effort: low, medium, high or xhigh"},
             {"/temp [T]", "show or set the temperature (0 = greedy)"},
             {"/max-tokens [N]", "show or set the reply limit (0 = until the context is full)"},
+            {"/compact", "replace the conversation with a summary written by the model"},
+            {"/save PATH", "write the conversation to a JSON file (OpenAI messages)"},
+            {"/load PATH", "continue a conversation saved with /save"},
             {"/stats", "session throughput, KV cache and memory"},
             {"/quit", "exit (also /exit, Ctrl+D)"},
         };
-        for (const auto& c : kCommands) std::printf("  %s%-18s%s %s\n", pal_.label(), c[0], pal_.reset(), c[1]);
+        for (const auto& c : kCommands) std::printf("  %s%-19s%s %s\n", pal_.label(), c[0], pal_.reset(), c[1]);
         std::printf("%s  End a line with \\ to write several lines; Ctrl+C stops a reply.%s\n", pal_.dim(), pal_.reset());
     }
 
@@ -279,8 +298,26 @@ private:
         } else if (name == "/clear") {
             tr_.reset();
             history_.clear();
+            summary_.clear();
             kv_used_ = 0;
             note(pal_.good(), "conversation and KV cache cleared");
+        } else if (name == "/reasoning") {
+            if (!tmpl_.supports_reasoning_effort()) {
+                note(pal_.dim(), std::string("the ") + tmpl_.name() + " chat template has no reasoning control");
+            } else if (arg.empty()) {
+                note(pal_.dim(), "reasoning effort " + reasoning_summary());
+            } else if (const std::optional<ReasoningEffort> e = parse_reasoning_effort(arg)) {
+                effort_ = e;
+                note(pal_.good(), std::string("reasoning effort ") + reasoning_effort_name(*e) + "; it applies from the next message");
+            } else {
+                note(pal_.bad(), "usage: /reasoning low|medium|high|xhigh");
+            }
+        } else if (name == "/save") {
+            save(arg);
+        } else if (name == "/load") {
+            load(arg);
+        } else if (name == "/compact") {
+            compact();
         } else if (name == "/system") {
             if (arg.empty()) {
                 note(pal_.dim(), system_.empty() ? "no system prompt" : "system: " + system_);
@@ -328,16 +365,169 @@ private:
         return true;
     }
 
+    // The system prompt with the /compact summary of earlier turns.
+    std::string system_message() const {
+        if (summary_.empty()) return system_;
+        return (system_.empty() ? std::string() : system_ + "\n\n") + "Summary of the conversation so far:\n" + summary_;
+    }
+
+    // The prompt's messages. Earlier replies leave their reasoning out: it
+    // would crowd the context, and the model reasons afresh every turn.
     std::vector<ChatMessage> conversation() const {
         std::vector<ChatMessage> messages;
         messages.reserve(history_.size() + 1);
-        if (!system_.empty()) messages.push_back({"system", system_});
-        messages.insert(messages.end(), history_.begin(), history_.end());
+        if (const std::string system = system_message(); !system.empty()) messages.push_back({"system", system});
+        for (const ChatMessage& m : history_) {
+            messages.push_back(m);
+            messages.back().reasoning.clear();
+        }
         return messages;
     }
 
-    std::vector<int32_t> encode_conversation() const {
-        return tr_.tokenizer().encode(tmpl_.render(conversation()), tr_.tokenizer().add_bos(), true);
+    ChatOptions chat_options() const {
+        ChatOptions o;
+        o.reasoning_effort = effort_;
+        return o;
+    }
+
+    std::vector<int32_t> encode(const std::vector<ChatMessage>& messages, const ChatOptions& options) const {
+        return tr_.tokenizer().encode(tmpl_.render(messages, options), tr_.tokenizer().add_bos(), true);
+    }
+
+    std::vector<int32_t> encode_conversation() const { return encode(conversation(), chat_options()); }
+
+    // Streams a reply: reasoning dimmed, then the answer. Fills `parser`.
+    struct Shown {
+        enum class Part { None, Reasoning, Content } part = Part::None;
+        bool newline = true;  // the last printed character ends a line
+    };
+    void show(const ChatDelta& d, Shown& shown) const {
+        if (!d.reasoning.empty()) {
+            if (shown.part == Shown::Part::Content) std::fputs("\n\n", stdout);
+            if (shown.part != Shown::Part::Reasoning) std::fputs(pal_.dim(), stdout);
+            shown.part = Shown::Part::Reasoning;
+            std::fwrite(d.reasoning.data(), 1, d.reasoning.size(), stdout);
+            shown.newline = d.reasoning.back() == '\n';
+        }
+        if (!d.content.empty()) {
+            if (shown.part == Shown::Part::Reasoning) std::printf("%s\n\n", pal_.reset());
+            shown.part = Shown::Part::Content;
+            std::fwrite(d.content.data(), 1, d.content.size(), stdout);
+            shown.newline = d.content.back() == '\n';
+        }
+        std::fflush(stdout);
+    }
+
+    void save(const std::string& path) const {
+        if (path.empty()) {
+            note(pal_.bad(), "usage: /save PATH");
+            return;
+        }
+        json::Value messages = json::Value::array();
+        std::vector<ChatMessage> all;
+        if (const std::string system = system_message(); !system.empty()) all.push_back({"system", system});
+        all.insert(all.end(), history_.begin(), history_.end());
+        for (const ChatMessage& m : all) {
+            json::Value msg = json::Value::object();
+            msg.set("role", m.role);
+            msg.set("content", m.content);
+            if (!m.reasoning.empty()) msg.set("reasoning_content", m.reasoning);
+            messages.push_back(std::move(msg));
+        }
+        json::Value doc = json::Value::object();
+        doc.set("model", tr_.summary());
+        if (effort_) doc.set("reasoning_effort", reasoning_effort_name(*effort_));
+        doc.set("messages", std::move(messages));
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << doc.dump_spaced() << "\n";
+        if (!out) {
+            note(pal_.bad(), "cannot write " + path);
+            return;
+        }
+        note(pal_.good(), strf("saved %zu messages to %s", all.size(), path.c_str()));
+    }
+
+    void load(const std::string& path) {
+        if (path.empty()) {
+            note(pal_.bad(), "usage: /load PATH");
+            return;
+        }
+        std::string text;
+        try {
+            text = read_file(path);
+        } catch (const std::exception& e) {
+            note(pal_.bad(), e.what());
+            return;
+        }
+        // A saved document, or a bare messages array.
+        const size_t first = text.find_first_not_of(" \t\r\n");
+        if (first != std::string::npos && text[first] == '[') text = "{\"messages\": " + text + "}";
+        openai::ChatRequest req;
+        if (const std::string err = openai::parse_chat_request(text, req); !err.empty()) {
+            note(pal_.bad(), path + ": " + err);
+            return;
+        }
+        std::vector<ChatMessage>& messages = req.messages;
+        system_.clear();
+        if (!messages.empty() && messages.front().role == "system") {
+            system_ = messages.front().content;
+            messages.erase(messages.begin());
+        }
+        history_ = std::move(messages);
+        summary_.clear();
+        if (req.options.reasoning_effort) effort_ = req.options.reasoning_effort;
+        kv_used_ = 0;
+        note(pal_.good(), strf("loaded %zu messages from %s", history_.size(), path.c_str()));
+    }
+
+    // Asks the model for a summary of the conversation, which then stands in
+    // for it (in the system message) so the context starts nearly empty.
+    void compact() {
+        if (history_.empty()) {
+            note(pal_.dim(), "nothing to compact");
+            return;
+        }
+        std::vector<ChatMessage> messages = conversation();
+        messages.push_back({"user",
+                            "Write a concise summary of our conversation above for your own future reference: its "
+                            "topics and every fact, decision and open question that matters, ending with what I asked "
+                            "for most recently. Do not mention this request. Write only the summary."});
+        ChatOptions options = chat_options();
+        options.reasoning_effort = ReasoningEffort::Low;
+        const std::vector<int32_t> tokens = encode(messages, options);
+        const int n_ctx = tr_.backend().n_ctx();
+        if (static_cast<int>(tokens.size()) + 64 >= n_ctx) {
+            note(pal_.bad(), "the conversation no longer fits the context; /clear or /save it instead");
+            return;
+        }
+        GenerationParams gen = gen_;
+        gen.max_tokens = std::min(1024, n_ctx - static_cast<int>(tokens.size()));
+        ChatOutputParser parser(tmpl_.format(), {});
+        note(pal_.dim(), strf("summarizing %zu messages...", history_.size()));
+        g_interrupted = 0;
+        GenerationStats st;
+        try {
+            st = tr_.generate(tokens, gen, [&](std::string_view piece) {
+                parser.push(piece);
+                return g_interrupted == 0;
+            });
+        } catch (const std::exception& e) {
+            note(pal_.bad(), std::string("error: ") + e.what());
+            return;
+        }
+        parser.finish();
+        if (st.finish_reason == "cancelled" || g_interrupted != 0 || parser.content().empty()) {
+            g_interrupted = 0;
+            note(pal_.warn(), "compaction stopped; the conversation is unchanged");
+            return;
+        }
+        const size_t before = history_.size();
+        summary_ = parser.content();
+        history_.clear();
+        kv_used_ = 0;
+        note(pal_.dim(), summary_);
+        note(pal_.good(), strf("compacted %zu messages into a %zu-character summary (%d tokens)", before, summary_.size(),
+                               st.n_generated));
     }
 
     std::string kv_bar(int used, int total, int width) const {
@@ -414,24 +604,25 @@ private:
         std::fflush(stdout);
         const std::string erase = "\r" + std::string(status.size(), ' ') + "\r";
 
-        std::string reply;
+        ChatOutputParser parser(tmpl_.format(), {});
+        Shown shown;
         const std::optional<basalt::CacheStats> cache0 = tr_.backend().expert_cache_stats();
         const double t0 = now_seconds();
         GenerationStats st;
         g_interrupted = 0;
         try {
             st = tr_.generate(tokens, gen, [&](std::string_view piece) {
-                if (spinner) {
+                const ChatDelta d = parser.push(piece);
+                if (spinner && !d.empty()) {
                     std::fputs(erase.c_str(), stdout);
                     spinner = false;
                 }
-                reply += piece;
-                std::fwrite(piece.data(), 1, piece.size(), stdout);
-                std::fflush(stdout);
+                show(d, shown);
                 return g_interrupted == 0;
             });
         } catch (const std::exception& e) {
             if (spinner) std::fputs(erase.c_str(), stdout);
+            std::fputs(pal_.reset(), stdout);
             clearerr(stdout);
             note(pal_.bad(), std::string("error: ") + e.what());
             history_.pop_back();
@@ -439,18 +630,30 @@ private:
             kv_used_ = 0;
             return;
         }
+        const ChatDelta rest = parser.finish();
+        if (spinner && !rest.empty()) {
+            std::fputs(erase.c_str(), stdout);
+            spinner = false;
+        }
+        show(rest, shown);
         const double elapsed = now_seconds() - t0;
         if (spinner) std::fputs(erase.c_str(), stdout);
+        if (shown.part == Shown::Part::Reasoning) std::fputs(pal_.reset(), stdout);
         clearerr(stdout);
         const bool cancelled = st.finish_reason == "cancelled" || g_interrupted != 0;
         g_interrupted = 0;
 
-        if (!reply.empty() && reply.back() != '\n') std::fputc('\n', stdout);
+        if (!shown.newline) std::fputc('\n', stdout);
         if (cancelled) note(pal_.warn(), "[stopped]");
-        if (reply.empty() && cancelled) {
+        if (parser.content().empty()) {
             history_.pop_back();  // nothing was answered
+            if (!cancelled && !parser.reasoning().empty()) {
+                note(pal_.warn(), "the reply ended while reasoning (/max-tokens or /reasoning low)");
+            }
         } else {
-            history_.push_back({"assistant", reply});
+            ChatMessage answer("assistant", parser.content());
+            answer.reasoning = parser.reasoning();
+            history_.push_back(std::move(answer));
         }
 
         kv_used_ = st.n_prompt + st.n_decode;
@@ -509,8 +712,11 @@ private:
                                    static_cast<double>(cs->bytes_read) / (1024.0 * 1024.0),
                                    static_cast<double>(cs->bytes_read) / (1024.0 * 1024.0) / static_cast<double>(tokens)));
         }
+        field("template", tmpl_.name());
+        if (tmpl_.supports_reasoning_effort()) field("reasoning", reasoning_summary());
         field("sampling", sampling_summary());
         field("system", system_.empty() ? std::string("(none)") : system_);
+        if (!summary_.empty()) field("summary", strf("%zu characters from /compact stand in for earlier turns", summary_.size()));
     }
 
     Transformer& tr_;
@@ -519,6 +725,8 @@ private:
     std::string system_;
     GenerationParams gen_;
     int max_tokens_;
+    std::optional<ReasoningEffort> effort_;
+    std::string summary_;  // /compact: summary of the turns it replaced
     std::vector<ChatMessage> history_;
     int kv_used_ = 0;
     SessionTotals totals_;
@@ -536,6 +744,7 @@ int main(int argc, char** argv) {
         bool interactive = false;
         bool n_set = false;
         bool no_color = false;
+        std::optional<ReasoningEffort> effort;
         GenerationParams gen;
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -553,6 +762,9 @@ int main(int argc, char** argv) {
                 interactive = true;
             } else if (arg == "--system") {
                 system = tools::next_value(argc, argv, i);
+            } else if (arg == "--reasoning-effort") {
+                effort = parse_reasoning_effort(tools::next_value(argc, argv, i));
+                if (!effort) throw std::invalid_argument("--reasoning-effort must be low, medium, high or xhigh");
             } else if (arg == "--temp") {
                 gen.sampling.temperature = tools::to_float(tools::next_value(argc, argv, i), "--temp");
             } else if (arg == "--top-k") {
@@ -591,7 +803,12 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             const auto tr = Transformer::load(options);
             install_sigint_handler();
-            ChatRepl repl(*tr, pal, system, gen, n_set ? std::max(gen.max_tokens, 0) : kChatDefaultMaxTokens);
+            // Reasoning models think before they answer: by default a reply may
+            // fill the context rather than stop mid-thought.
+            const int max_tokens = n_set ? std::max(gen.max_tokens, 0)
+                                   : tr->chat_template().supports_reasoning_effort() ? 0
+                                                                                      : kChatDefaultMaxTokens;
+            ChatRepl repl(*tr, pal, system, gen, max_tokens, effort);
             return repl.run(prompt);
         }
 
@@ -600,21 +817,47 @@ int main(int argc, char** argv) {
         log::info("backend: %s, loaded in %.2f s", tr->backend().description().c_str(), tr->load_seconds());
 
         std::string text = prompt;
+        const ChatTemplate& tmpl = tr->chat_template();
         if (chat) {
-            const ChatTemplate& tmpl = tr->chat_template();
             std::vector<ChatMessage> messages;
             if (!system.empty()) messages.push_back({"system", system});
             messages.push_back({"user", prompt});
-            text = tmpl.render(messages);
+            ChatOptions chat_options;
+            chat_options.reasoning_effort = effort;
+            text = tmpl.render(messages, chat_options);
+            gen.render_special = tmpl.needs_control_tokens();
             log::debug("chat template: %s", tmpl.name());
         }
         const std::vector<int32_t> tokens = tr->tokenizer().encode(text, tr->tokenizer().add_bos(), true);
 
-        const GenerationStats st = tr->generate(tokens, gen, [](std::string_view piece) {
-            std::fwrite(piece.data(), 1, piece.size(), stdout);
-            std::fflush(stdout);
+        // --chat: the answer goes to stdout, the reasoning (dimmed on a
+        // terminal) to stderr.
+        ChatOutputParser parser(tmpl.format(), {});
+        const bool dim_reasoning = isatty(STDERR_FILENO) != 0 && color_wanted(no_color);
+        bool reasoning_shown = false;
+        const auto print = [&](const ChatDelta& d) {
+            if (!d.reasoning.empty()) {
+                if (!reasoning_shown && dim_reasoning) std::fputs("\033[2m", stderr);
+                reasoning_shown = true;
+                std::fwrite(d.reasoning.data(), 1, d.reasoning.size(), stderr);
+                std::fflush(stderr);
+            }
+            if (!d.content.empty()) {
+                std::fwrite(d.content.data(), 1, d.content.size(), stdout);
+                std::fflush(stdout);
+            }
+        };
+        const GenerationStats st = tr->generate(tokens, gen, [&](std::string_view piece) {
+            if (chat) {
+                print(parser.push(piece));
+            } else {
+                std::fwrite(piece.data(), 1, piece.size(), stdout);
+                std::fflush(stdout);
+            }
             return true;
         });
+        if (chat) print(parser.finish());
+        if (reasoning_shown) std::fputs(dim_reasoning ? "\033[0m\n" : "\n", stderr);
         std::fputc('\n', stdout);
         std::fflush(stdout);
 

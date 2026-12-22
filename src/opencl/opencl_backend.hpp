@@ -15,7 +15,12 @@ namespace cl {
 struct DeviceInfo;
 }
 
+// Throws std::runtime_error for models opencl_unsupported_reason() rejects.
 std::unique_ptr<Backend> make_opencl_backend(const Model& model, const BackendOptions& options);
+
+// Why `model` cannot run on the OpenCL backend (an architecture or weight
+// type without GPU kernels), or an empty string when it can.
+std::string opencl_unsupported_reason(const Model& model);
 
 // Compiler options for kKernelSource on `device`: OpenCL C standard, fast
 // math, HEAD_DIM and FENRIR_FP16 (when the device has cl_khr_fp16).

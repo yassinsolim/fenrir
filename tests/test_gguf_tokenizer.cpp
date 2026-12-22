@@ -12,6 +12,7 @@
 #include "common/memory.hpp"
 #include "gguf_writer.hpp"
 #include "model/gguf.hpp"
+#include "model/iq_tables.hpp"
 #include "model/quant.hpp"
 #include "model/tokenizer.hpp"
 #include "opencl/repack.hpp"
@@ -256,6 +257,226 @@ TEST_CASE("quant: Q4_0 and Q8_0 round trips stay within the quantization step") 
     CHECK_NEAR(r[5], -2.0, 0.0);
 }
 
+namespace {
+
+// Reference decoders transcribed from ggml-quants.c, reading the blocks as
+// raw bytes at ggml's struct offsets.
+float half_at(const uint8_t* p) {
+    uint16_t v;
+    std::memcpy(&v, p, 2);
+    return fp16_to_fp32(v);
+}
+
+void ggml_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = static_cast<uint8_t>((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
+        m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4));
+    }
+}
+
+void ggml_q4_k(const uint8_t* b, float* y) {  // block_q4_K: d, dmin, scales[12], qs[128]
+    const float d = half_at(b), min = half_at(b + 2);
+    const uint8_t* q = b + 16;
+    int is = 0;
+    for (int j = 0; j < 256; j += 64) {
+        uint8_t sc, m;
+        ggml_scale_min_k4(is + 0, b + 4, sc, m);
+        const float d1 = d * sc, m1 = min * m;
+        ggml_scale_min_k4(is + 1, b + 4, sc, m);
+        const float d2 = d * sc, m2 = min * m;
+        for (int l = 0; l < 32; ++l) *y++ = d1 * (q[l] & 0xF) - m1;
+        for (int l = 0; l < 32; ++l) *y++ = d2 * (q[l] >> 4) - m2;
+        q += 32;
+        is += 2;
+    }
+}
+
+void ggml_q5_k(const uint8_t* b, float* y) {  // block_q5_K: d, dmin, scales[12], qh[32], qs[128]
+    const float d = half_at(b), min = half_at(b + 2);
+    const uint8_t* qh = b + 16;
+    const uint8_t* ql = b + 48;
+    int is = 0;
+    uint8_t u1 = 1, u2 = 2;
+    for (int j = 0; j < 256; j += 64) {
+        uint8_t sc, m;
+        ggml_scale_min_k4(is + 0, b + 4, sc, m);
+        const float d1 = d * sc, m1 = min * m;
+        ggml_scale_min_k4(is + 1, b + 4, sc, m);
+        const float d2 = d * sc, m2 = min * m;
+        for (int l = 0; l < 32; ++l) *y++ = d1 * ((ql[l] & 0xF) + (qh[l] & u1 ? 16 : 0)) - m1;
+        for (int l = 0; l < 32; ++l) *y++ = d2 * ((ql[l] >> 4) + (qh[l] & u2 ? 16 : 0)) - m2;
+        ql += 32;
+        is += 2;
+        u1 = static_cast<uint8_t>(u1 << 2);
+        u2 = static_cast<uint8_t>(u2 << 2);
+    }
+}
+
+uint8_t grid_byte(uint64_t entry, int j) { return static_cast<uint8_t>(entry >> (8 * j)); }
+
+void ggml_iq3_xxs(const uint8_t* b, float* y) {  // block_iq3_xxs: d, qs[96]
+    const float d = half_at(b);
+    const uint8_t* qs = b + 2;
+    const uint8_t* scales_and_signs = qs + 64;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        uint32_t aux32;
+        std::memcpy(&aux32, scales_and_signs + 4 * ib32, 4);
+        const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t signs = iq::kSignsIq2xs[(aux32 >> (7 * l)) & 127];
+            const uint32_t g1 = iq::kIq3xxsGrid[qs[2 * l + 0]], g2 = iq::kIq3xxsGrid[qs[2 * l + 1]];
+            for (int j = 0; j < 4; ++j) {
+                y[j + 0] = db * grid_byte(g1, j) * (signs & iq::kMaskIq2xs[j + 0] ? -1.f : 1.f);
+                y[j + 4] = db * grid_byte(g2, j) * (signs & iq::kMaskIq2xs[j + 4] ? -1.f : 1.f);
+            }
+            y += 8;
+        }
+        qs += 8;
+    }
+}
+
+void ggml_iq3_s(const uint8_t* b, float* y) {  // block_iq3_s: d, qs[64], qh[8], signs[32], scales[4]
+    const float d = half_at(b);
+    const uint8_t* qs = b + 2;
+    const uint8_t* qh = b + 66;
+    const uint8_t* signs = b + 74;
+    const uint8_t* scales = b + 106;
+    for (int ib32 = 0; ib32 < 8; ib32 += 2) {
+        const float db1 = d * static_cast<float>(1 + 2 * (scales[ib32 / 2] & 0xf));
+        const float db2 = d * static_cast<float>(1 + 2 * (scales[ib32 / 2] >> 4));
+        for (int half = 0; half < 2; ++half) {
+            const float db = half == 0 ? db1 : db2;
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t g1 = iq::kIq3sGrid[qs[2 * l + 0] | ((qh[half] << (8 - 2 * l)) & 256)];
+                const uint32_t g2 = iq::kIq3sGrid[qs[2 * l + 1] | ((qh[half] << (7 - 2 * l)) & 256)];
+                for (int j = 0; j < 4; ++j) {
+                    y[j + 0] = db * grid_byte(g1, j) * (signs[l] & iq::kMaskIq2xs[j + 0] ? -1.f : 1.f);
+                    y[j + 4] = db * grid_byte(g2, j) * (signs[l] & iq::kMaskIq2xs[j + 4] ? -1.f : 1.f);
+                }
+                y += 8;
+            }
+            qs += 8;
+            signs += 4;
+        }
+        qh += 2;
+    }
+}
+
+void ggml_iq2_s(const uint8_t* b, float* y) {  // block_iq2_s: d, qs[64], qh[8], scales[8]
+    const float d = half_at(b);
+    const uint8_t* qs = b + 2;
+    const uint8_t* qh = b + 66;
+    const uint8_t* scales = b + 74;
+    const uint8_t* signs = qs + 32;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const float db[2] = {d * (0.5f + (scales[ib32] & 0xf)) * 0.25f, d * (0.5f + (scales[ib32] >> 4)) * 0.25f};
+        for (int l = 0; l < 4; ++l) {
+            const float dl = db[l / 2];
+            const uint64_t g = iq::kIq2sGrid[qs[l] | ((qh[ib32] << (8 - 2 * l)) & 0x300)];
+            for (int j = 0; j < 8; ++j) y[j] = dl * grid_byte(g, j) * (signs[l] & iq::kMaskIq2xs[j] ? -1.f : 1.f);
+            y += 8;
+        }
+        qs += 4;
+        signs += 4;
+    }
+}
+
+uint64_t fnv1a(const void* data, size_t n) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= static_cast<const uint8_t*>(data)[i];
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+}  // namespace
+
+TEST_CASE("quant: IQ codebooks and sign tables are bit-identical to ggml's") {
+    // FNV-1a of each little-endian table as ggml-common.h defines it.
+    CHECK_EQ(fnv1a(iq::kMaskIq2xs, sizeof(iq::kMaskIq2xs)), 0x0af7003a53c25e16ull);
+    CHECK_EQ(fnv1a(iq::kSignsIq2xs, sizeof(iq::kSignsIq2xs)), 0xf19ba8f8c3292ba5ull);
+    CHECK_EQ(fnv1a(iq::kSigns64, sizeof(iq::kSigns64)), 0x0489efa5fce1baa5ull);
+    CHECK_EQ(fnv1a(iq::kIq3xxsGrid, sizeof(iq::kIq3xxsGrid)), 0xdfa5dc83d6a155d5ull);
+    CHECK_EQ(fnv1a(iq::kIq3sGrid, sizeof(iq::kIq3sGrid)), 0xfa37020c25b44829ull);
+    CHECK_EQ(fnv1a(iq::kIq2sGrid, sizeof(iq::kIq2sGrid)), 0x123edd38a3b62b90ull);
+}
+
+TEST_CASE("quant: Q4_K, Q5_K, IQ3_XXS, IQ3_S and IQ2_S decode exactly like ggml's reference") {
+    std::mt19937 rng(23);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::uniform_real_distribution<float> scale(0.001f, 0.1f);
+    const struct {
+        GgmlType type;
+        size_t bytes;
+        void (*ref)(const uint8_t*, float*);
+        int halves;  // leading fp16 scales
+    } formats[] = {{GgmlType::Q4_K, 144, ggml_q4_k, 2}, {GgmlType::Q5_K, 176, ggml_q5_k, 2},
+                   {GgmlType::IQ3_XXS, 98, ggml_iq3_xxs, 1}, {GgmlType::IQ3_S, 110, ggml_iq3_s, 1},
+                   {GgmlType::IQ2_S, 82, ggml_iq2_s, 1}};
+    for (const auto& f : formats) {
+        CHECK_EQ(ggml_block_bytes(f.type), f.bytes);
+        CHECK_EQ(ggml_block_size(f.type), 256);
+        CHECK(ggml_type_supported(static_cast<uint32_t>(f.type)));
+        constexpr int kBlocks = 64;
+        std::vector<uint8_t> data(f.bytes * kBlocks);
+        for (uint8_t& b : data) b = static_cast<uint8_t>(byte(rng));
+        for (int i = 0; i < kBlocks; ++i) {
+            for (int h = 0; h < f.halves; ++h) {
+                const uint16_t v = fp32_to_fp16(scale(rng));
+                std::memcpy(data.data() + f.bytes * static_cast<size_t>(i) + 2 * static_cast<size_t>(h), &v, 2);
+            }
+        }
+        std::vector<float> got(256 * kBlocks), want(256 * kBlocks);
+        dequantize_row(f.type, data.data(), got.data(), 256 * kBlocks);
+        for (int i = 0; i < kBlocks; ++i) f.ref(data.data() + f.bytes * static_cast<size_t>(i), want.data() + 256 * i);
+        size_t mismatches = 0;
+        for (size_t i = 0; i < got.size(); ++i) mismatches += got[i] != want[i];
+        if (mismatches != 0) {
+            fail(__FILE__, __LINE__, std::string(ggml_type_name(f.type)) + ": " + std::to_string(mismatches) +
+                                         " elements differ from the ggml reference");
+        }
+    }
+    CHECK(std::string(ggml_type_name(GgmlType::IQ3_XXS)) == "IQ3_XXS");
+    CHECK(!ggml_type_supported(23));  // IQ4_XS stays unsupported
+}
+
+TEST_CASE("quant: dequantizes hand-built Q4_K and IQ3_XXS blocks") {
+    BlockQ4_K q4k{};
+    q4k.d = fp32_to_fp16(1.0f);
+    q4k.dmin = fp32_to_fp16(0.5f);
+    q4k.scales[0] = 3 | 0x40;    // sub-block 0 scale 3; bit 6 adds 16 to sub-block 4's scale
+    q4k.scales[4] = 2 | 0x80;    // sub-block 0 min 2; bit 7 adds 32 to sub-block 4's min
+    q4k.scales[1] = 4;           // sub-block 1 scale
+    q4k.scales[5] = 1;           // sub-block 1 min
+    q4k.scales[8] = 2 | (3 << 4);  // sub-block 4: low scale bits 2, low min bits 3
+    q4k.qs[0] = 0x75;            // element 0 = 5, element 32 = 7
+    q4k.qs[64] = 0x01;           // element 128 = 1
+    float out[256];
+    dequantize_row(GgmlType::Q4_K, &q4k, out, 256);
+    CHECK_NEAR(out[0], 3 * 5 - 0.5 * 2, 0.0);
+    CHECK_NEAR(out[32], 4 * 7 - 0.5 * 1, 0.0);
+    CHECK_NEAR(out[128], 18 * 1 - 0.5 * 35, 0.0);
+    CHECK_NEAR(out[1], -0.5 * 2, 0.0);
+
+    BlockIQ3_XXS iq{};
+    iq.d = fp32_to_fp16(1.0f);
+    iq.qs[0] = 5;  // grid entries of elements 0-3 and 4-7
+    iq.qs[1] = 7;
+    const uint32_t aux = (3u << 28) | 1u;  // scale 3, sign pattern 1 (elements 0 and 7 negative)
+    std::memcpy(iq.qs + 64, &aux, 4);
+    dequantize_row(GgmlType::IQ3_XXS, &iq, out, 256);
+    const double db = (0.5 + 3) * 0.5;
+    CHECK_NEAR(out[0], -db * (iq::kIq3xxsGrid[5] & 0xFF), 0.0);
+    CHECK_NEAR(out[1], db * ((iq::kIq3xxsGrid[5] >> 8) & 0xFF), 0.0);
+    CHECK_NEAR(out[7], -db * (iq::kIq3xxsGrid[7] >> 24), 0.0);
+    CHECK_NEAR(out[8], db * (iq::kIq3xxsGrid[0] & 0xFF), 0.0);            // same 32-element scale, sign pattern 0
+    CHECK_NEAR(out[32], 0.5 * 0.5 * (iq::kIq3xxsGrid[0] & 0xFF), 0.0);    // next 32: scale 0
+}
+
 TEST_CASE("repack: every GPU layout round-trips bit-exactly, including shards") {
     std::mt19937 rng(11);
     for (const GgmlType type : {GgmlType::Q4_0, GgmlType::Q4_1, GgmlType::Q5_0, GgmlType::Q5_1, GgmlType::Q8_0,
@@ -353,6 +574,61 @@ TEST_CASE("tokenizer: BPE merges never cross pre-tokenizer word boundaries") {
     CHECK(tk.encode("a b", false) == std::vector<int32_t>({97, 257}));
     // Llama 3 groups up to three digits, so "1234" splits as "123" + "4".
     CHECK(tk.encode("1234", false) == std::vector<int32_t>({258, 51, 52}));
+}
+
+namespace {
+
+// GPT-2 byte-level spelling of `raw`: printable bytes as themselves, the
+// others as U+0100 + their rank.
+std::string byte_level(std::string_view raw) {
+    std::string out;
+    for (const char ch : raw) {
+        const int b = static_cast<unsigned char>(ch);
+        const auto printable = [](int v) { return (v >= 33 && v <= 126) || (v >= 161 && v <= 172) || (v >= 174 && v <= 255); };
+        uint32_t cp = static_cast<uint32_t>(b);
+        if (!printable(b)) {
+            cp = 256;
+            for (int v = 0; v < b; ++v) cp += printable(v) ? 0 : 1;
+        }
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("tokenizer: GPT-4o (inkling2) pre-tokenizer splits on letter case, digit triples and punctuation runs") {
+    std::vector<std::string> tokens;
+    for (int b = 0; b < 256; ++b) tokens.push_back(byte_level(std::string(1, static_cast<char>(b))));
+    const auto word = [&](std::string_view raw) {
+        tokens.push_back(byte_level(raw));
+        return static_cast<int32_t>(tokens.size() - 1);
+    };
+    const int32_t hello = word("Hello"), worlds = word("World's"), d123 = word("123"), d45 = word("45");
+    const int32_t foo = word(" foo"), bangs = word("!!\n\n"), bar = word("bar"), camel = word("camel");
+    const int32_t case_ = word("Case"), server = word("HTTPServer"), caps = word(" ALLCAPS"), im = word("I'M");
+    const int32_t fine = word(" fine"), dont = word("don't"), newlines = word("\n\n"), sp_b = word(" b"), he = word("He");
+    GgufWriter w;
+    w.add_string("tokenizer.ggml.model", "gpt2");
+    w.add_string("tokenizer.ggml.pre", "inkling2");
+    w.add_string_array("tokenizer.ggml.tokens", tokens);
+    w.add_string_array("tokenizer.ggml.merges", {"H e"});
+    const auto g = open_written(w, "tok-gpt4o.gguf");
+    const Tokenizer tk = Tokenizer::from_gguf(*g);
+    CHECK(tk.pre_split() == Tokenizer::PreSplit::Gpt4o);
+    using Ids = std::vector<int32_t>;
+    // Whole words in the vocabulary skip the merges (inkling2 ignores them for vocabulary hits).
+    CHECK(tk.encode("HelloWorld's 12345 foo!!\n\nbar", false) == Ids({hello, worlds, ' ', d123, d45, foo, bangs, bar}));
+    CHECK(tk.encode("camelCaseHTTPServer ALLCAPS.", false) == Ids({camel, case_, server, caps, '.'}));
+    CHECK(tk.encode("I'M fine", false) == Ids({im, fine}));
+    CHECK(tk.encode("don't", false) == Ids({dont}));
+    CHECK(tk.encode("a\n\n  b", false) == Ids({'a', newlines, ' ', sp_b}));
+    CHECK(tk.encode("Hex", false) == Ids({he, 'x'}));  // other words still merge
 }
 
 TEST_CASE("tokenizer: SentencePiece scores, space prefix and byte fallback") {
@@ -461,6 +737,53 @@ TEST_CASE("memory: budget parses /proc/meminfo and refuses oversized KV caches")
     }
     CHECK(refused_unknown);
     check_memory_budget(plan, std::nullopt, false);
+}
+
+TEST_CASE("memory: memory-mapped weights need only a working set; residency streams what does not fit") {
+    // Muse Glimmer 1.5 30B UD-IQ3_XXS (12.2 GiB read per token) on a 16 GB
+    // handheld with 12 GiB available: the GGUF stays mapped and only its
+    // working set, the KV cache and the scratch must fit.
+    MemoryPlan plan;
+    plan.backend = "cpu";
+    plan.n_ctx = 4096;
+    plan.weights = uint64_t{12500} << 20;
+    plan.weights_mapped = true;
+    plan.weights_working_set = kMinWeightWorkingSet;
+    plan.kv_cache = uint64_t{140} << 20;
+    plan.scratch = uint64_t{100} << 20;
+    CHECK_EQ(plan.resident_weights(), kMinWeightWorkingSet);
+    check_memory_plan(plan, uint64_t{12} << 30);
+
+    // Copied weights would not fit.
+    MemoryPlan copied = plan;
+    copied.weights_mapped = false;
+    CHECK_THROWS(check_memory_plan(copied, uint64_t{12} << 30));
+
+    // An oversized KV cache is still refused, with a --ctx that fits.
+    plan.n_ctx = 1048576;
+    plan.kv_cache = uint64_t{36} << 30;
+    bool refused = false;
+    try {
+        check_memory_plan(plan, uint64_t{12} << 30);
+    } catch (const std::runtime_error& e) {
+        refused = std::string(e.what()).find("use --ctx") != std::string::npos;
+    }
+    CHECK(refused);
+
+    // Page-cache residency: 52 layers of 230 MiB and a 600 MiB output projection.
+    const std::vector<uint64_t> layers(52, uint64_t{230} << 20);
+    const uint64_t output = uint64_t{600} << 20;
+    const WeightResidency everything = plan_weight_residency(layers, output, std::nullopt, 1);
+    CHECK(!everything.streaming);
+    CHECK_EQ(everything.resident_layers, 52);
+    CHECK(!plan_weight_residency(layers, output, uint64_t{13} << 30, 1).streaming);
+    const WeightResidency partial = plan_weight_residency(layers, output, uint64_t{10} << 30, 1);
+    CHECK(partial.streaming);
+    // (10240 - 600 - 2 * 230 in flight) / 230 = 39.9
+    CHECK_EQ(partial.resident_layers, 39);
+    const WeightResidency none = plan_weight_residency(layers, output, uint64_t{1} << 30, 1);
+    CHECK(none.streaming);
+    CHECK_EQ(none.resident_layers, 0);
 }
 
 // llama.cpp's tokenizer vectors (models/ggml-vocab-*.gguf with .inp/.out), run when

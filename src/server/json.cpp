@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 #include "model/unicode.hpp"
@@ -246,7 +247,9 @@ void write_string(std::string& out, std::string_view s) {
     out.push_back('"');
 }
 
-void Value::dump_to(std::string& out) const {
+void Value::dump_to(std::string& out) const { dump_to(out, false); }
+
+void Value::dump_to(std::string& out, bool spaced) const {
     switch (type_) {
         case Type::Null:
             out += "null";
@@ -262,7 +265,11 @@ void Value::dump_to(std::string& out) const {
                 std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(number_));
                 out += buf;
             } else {
-                std::snprintf(buf, sizeof(buf), "%.9g", number_);
+                // Shortest form that reads back as the same double.
+                for (int precision = 9; precision <= 17; ++precision) {
+                    std::snprintf(buf, sizeof(buf), "%.*g", precision, number_);
+                    if (std::strtod(buf, nullptr) == number_) break;
+                }
                 out += buf;
             }
             break;
@@ -273,18 +280,18 @@ void Value::dump_to(std::string& out) const {
         case Type::Array:
             out.push_back('[');
             for (size_t i = 0; i < array_.size(); ++i) {
-                if (i > 0) out.push_back(',');
-                array_[i].dump_to(out);
+                if (i > 0) out += spaced ? ", " : ",";
+                array_[i].dump_to(out, spaced);
             }
             out.push_back(']');
             break;
         case Type::Object:
             out.push_back('{');
             for (size_t i = 0; i < object_.size(); ++i) {
-                if (i > 0) out.push_back(',');
+                if (i > 0) out += spaced ? ", " : ",";
                 write_string(out, object_[i].first);
-                out.push_back(':');
-                object_[i].second.dump_to(out);
+                out += spaced ? ": " : ":";
+                object_[i].second.dump_to(out, spaced);
             }
             out.push_back('}');
             break;
@@ -293,7 +300,13 @@ void Value::dump_to(std::string& out) const {
 
 std::string Value::dump() const {
     std::string out;
-    dump_to(out);
+    dump_to(out, false);
+    return out;
+}
+
+std::string Value::dump_spaced() const {
+    std::string out;
+    dump_to(out, true);
     return out;
 }
 

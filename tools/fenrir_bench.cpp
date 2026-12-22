@@ -469,6 +469,12 @@ void model_bench(const tools::CommonArgs& common, const std::vector<BackendKind>
             std::printf("| %-28s | %9s | %-7s | skipped: %s\n", "", "", label, e.what());
             continue;
         }
+        if (!basalt_pack && tr->backend().kind() != kind) {
+            // The model has no kernels for the requested backend and fell back.
+            std::printf("| %-28s | %9s | %-7s | skipped: the model runs on %s only\n", "", "", label,
+                        backend_name(tr->backend().kind()));
+            continue;
+        }
         const std::string name = tr->name().substr(0, 28);
         const double size_mib = static_cast<double>(tr->file_bytes()) / (1024.0 * 1024.0);
         log::info("%s: %s", label, tr->backend().description().c_str());

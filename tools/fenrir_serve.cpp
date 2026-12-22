@@ -22,6 +22,7 @@
 #include "engine/transformer.hpp"
 #include "server/http.hpp"
 #include "server/json.hpp"
+#include "server/openai.hpp"
 #include "server/web_ui.hpp"
 
 using namespace fenrir;
@@ -35,7 +36,9 @@ void usage() {
                  "  --host ADDR            listen address (default: 127.0.0.1)\n"
                  "  --port N               listen port (default: 8080)\n"
                  "  --alias NAME           model id reported to clients (default: file name)\n"
-                 "  --sleep-idle-seconds N unload the model after N idle seconds, 0 = never (default: 300)\n\n"
+                 "  --sleep-idle-seconds N unload the model after N idle seconds, 0 = never (default: 300)\n"
+                 "  --reasoning-effort L   default reasoning effort of requests without one: low | medium | high |\n"
+                 "                         xhigh (models with a reasoning control; default: the template's)\n\n"
                  "endpoints: GET / (chat UI), GET /health, GET /v1/models, POST /v1/chat/completions,\n"
                  "           POST /models/load, POST /models/unload\n",
                  tools::kCommonUsage);
@@ -47,6 +50,7 @@ struct ServeOptions {
     int port = 8080;
     std::string alias;
     int idle_seconds = 300;
+    std::optional<ReasoningEffort> reasoning_effort;
 };
 
 std::string model_id_from_path(const std::string& path) {
@@ -86,6 +90,7 @@ public:
 
     const std::string& id() const { return id_; }
     int n_ctx() const { return options_.common.n_ctx; }
+    std::optional<ReasoningEffort> reasoning_effort() const { return options_.reasoning_effort; }
     bool loaded() const { return loaded_.load(); }
     const char* backend() const { return backend_; }
 
@@ -159,68 +164,6 @@ private:
     std::atomic<double> last_used_{0.0};
 };
 
-std::string message_text(const json::Value& content) {
-    if (content.is_string()) return content.as_string();
-    std::string text;
-    for (const json::Value& part : content.items()) {
-        const json::Value* type = part.find("type");
-        const json::Value* t = part.find("text");
-        if (t != nullptr && (type == nullptr || type->as_string() == "text")) text += t->as_string();
-    }
-    return text;
-}
-
-struct ChatRequest {
-    std::vector<ChatMessage> messages;
-    GenerationParams gen;
-    int max_tokens = -1;  // -1: until the context is full
-    bool stream = false;
-    bool include_usage = false;
-};
-
-// Parses an OpenAI chat request; returns an error message on failure.
-std::string parse_chat_request(const std::string& body, ChatRequest& out) {
-    json::Value req;
-    try {
-        req = json::parse(body);
-    } catch (const std::exception& e) {
-        return e.what();
-    }
-    if (!req.is_object()) return "request body must be a JSON object";
-    const json::Value* messages = req.find("messages");
-    if (messages == nullptr || !messages->is_array() || messages->items().empty()) {
-        return "'messages' must be a non-empty array";
-    }
-    for (const json::Value& m : messages->items()) {
-        const json::Value* role = m.find("role");
-        const json::Value* content = m.find("content");
-        if (role == nullptr || !role->is_string()) return "every message needs a string 'role'";
-        std::string r = role->as_string();
-        if (r == "developer") r = "system";
-        if (r == "tool" || r == "function") r = "user";
-        out.messages.push_back({r, content != nullptr ? message_text(*content) : std::string()});
-    }
-    SamplerParams& sp = out.gen.sampling;
-    if (const json::Value* v = req.find("temperature"); v && v->is_number()) sp.temperature = static_cast<float>(v->as_number());
-    if (const json::Value* v = req.find("top_p"); v && v->is_number()) sp.top_p = static_cast<float>(v->as_number());
-    if (const json::Value* v = req.find("top_k"); v && v->is_number()) sp.top_k = static_cast<int>(v->as_number());
-    if (const json::Value* v = req.find("seed"); v && v->is_number()) sp.seed = static_cast<uint64_t>(v->as_number());
-    for (const char* key : {"max_tokens", "max_completion_tokens"}) {
-        if (const json::Value* v = req.find(key); v && v->is_number()) out.max_tokens = static_cast<int>(v->as_number());
-    }
-    if (const json::Value* v = req.find("stop")) {
-        if (v->is_string()) out.gen.stop.push_back(v->as_string());
-        for (const json::Value& s : v->items()) {
-            if (s.is_string()) out.gen.stop.push_back(s.as_string());
-        }
-    }
-    if (const json::Value* v = req.find("stream")) out.stream = v->as_bool(false);
-    if (const json::Value* so = req.find("stream_options")) {
-        if (const json::Value* iu = so->find("include_usage")) out.include_usage = iu->as_bool(false);
-    }
-    return {};
-}
-
 json::Value usage_json(const GenerationStats& st) {
     json::Value usage = json::Value::object();
     usage.set("prompt_tokens", st.n_prompt);
@@ -262,17 +205,19 @@ json::Value chunk_json(const std::string& id, int64_t created, const std::string
 }
 
 void handle_chat(const http::Request& req, http::Connection& conn, ModelHost& host) {
-    ChatRequest chat;
-    if (const std::string err = parse_chat_request(req.body, chat); !err.empty()) {
+    openai::ChatRequest chat;
+    if (const std::string err = openai::parse_chat_request(req.body, chat); !err.empty()) {
         conn.respond_json(400, error_body(err, "invalid_request_error").dump());
         return;
     }
+    if (!chat.options.reasoning_effort) chat.options.reasoning_effort = host.reasoning_effort();
     const std::string id = random_id("chatcmpl-");
     const int64_t created = static_cast<int64_t>(std::time(nullptr));
     bool streaming = false;
     try {
         host.with_model([&](Transformer& tr, const ChatTemplate& tmpl) {
-            const std::string prompt = tmpl.render(chat.messages);
+            if (!tmpl.supports_tools()) chat.options.tools.clear();
+            const std::string prompt = tmpl.render(chat.messages, chat.options);
             const std::vector<int32_t> tokens = tr.tokenizer().encode(prompt, tr.tokenizer().add_bos(), true);
             const int room = tr.backend().n_ctx() - static_cast<int>(tokens.size());
             if (room <= 0) {
@@ -283,6 +228,12 @@ void handle_chat(const http::Request& req, http::Connection& conn, ModelHost& ho
                 return;
             }
             chat.gen.max_tokens = chat.max_tokens < 0 ? room : std::min(chat.max_tokens, room);
+            chat.gen.render_special = tmpl.needs_control_tokens();
+            ChatOutputParser parser(tmpl.format(), chat.options.tools);
+            const auto finish_reason = [&](const GenerationStats& st) -> const char* {
+                if (!parser.tool_calls().empty()) return "tool_calls";
+                return st.finish_reason == "length" ? "length" : "stop";
+            };
 
             GenerationStats st;
             if (chat.stream) {
@@ -292,15 +243,33 @@ void handle_chat(const http::Request& req, http::Connection& conn, ModelHost& ho
                 role.set("role", "assistant");
                 role.set("content", "");
                 bool alive = conn.send_event(chunk_json(id, created, host.id(), std::move(role), nullptr).dump());
+                size_t calls_sent = 0;
+                const auto send = [&](const ChatDelta& d) {
+                    if (!alive) return;
+                    if (!d.reasoning.empty()) {
+                        json::Value delta = json::Value::object();
+                        delta.set("reasoning_content", d.reasoning);
+                        alive = alive && conn.send_event(chunk_json(id, created, host.id(), std::move(delta), nullptr).dump());
+                    }
+                    if (!d.content.empty()) {
+                        json::Value delta = json::Value::object();
+                        delta.set("content", d.content);
+                        alive = alive && conn.send_event(chunk_json(id, created, host.id(), std::move(delta), nullptr).dump());
+                    }
+                    if (!d.tool_calls.empty()) {
+                        json::Value delta = json::Value::object();
+                        delta.set("tool_calls", openai::tool_calls_json(d.tool_calls, calls_sent, true));
+                        calls_sent += d.tool_calls.size();
+                        alive = alive && conn.send_event(chunk_json(id, created, host.id(), std::move(delta), nullptr).dump());
+                    }
+                };
                 st = tr.generate(tokens, chat.gen, [&](std::string_view text) {
-                    json::Value delta = json::Value::object();
-                    delta.set("content", text);
-                    alive = alive && conn.send_event(chunk_json(id, created, host.id(), std::move(delta), nullptr).dump());
+                    send(parser.push(text));
                     return alive;
                 });
+                send(parser.finish());
                 if (alive) {
-                    const char* finish = st.finish_reason == "length" ? "length" : "stop";
-                    json::Value last = chunk_json(id, created, host.id(), json::Value::object(), finish);
+                    json::Value last = chunk_json(id, created, host.id(), json::Value::object(), finish_reason(st));
                     last.set("timings", timings_json(st));
                     conn.send_event(last.dump());
                     if (chat.include_usage) {
@@ -316,19 +285,25 @@ void handle_chat(const http::Request& req, http::Connection& conn, ModelHost& ho
                     conn.send_event("[DONE]");
                 }
             } else {
-                std::string text;
                 int pieces = 0;
                 st = tr.generate(tokens, chat.gen, [&](std::string_view piece) {
-                    text += piece;
+                    parser.push(piece);
                     return ++pieces % 16 != 0 || !conn.peer_closed();
                 });
+                parser.finish();
                 json::Value message = json::Value::object();
                 message.set("role", "assistant");
-                message.set("content", text);
+                if (parser.content().empty() && !parser.tool_calls().empty()) {
+                    message.set("content", json::Value());
+                } else {
+                    message.set("content", parser.content());
+                }
+                if (!parser.reasoning().empty()) message.set("reasoning_content", parser.reasoning());
+                if (!parser.tool_calls().empty()) message.set("tool_calls", openai::tool_calls_json(parser.tool_calls(), 0, false));
                 json::Value choice = json::Value::object();
                 choice.set("index", 0);
                 choice.set("message", std::move(message));
-                choice.set("finish_reason", st.finish_reason == "length" ? "length" : "stop");
+                choice.set("finish_reason", finish_reason(st));
                 json::Value choices = json::Value::array();
                 choices.push_back(std::move(choice));
                 json::Value resp = json::Value::object();
@@ -341,9 +316,9 @@ void handle_chat(const http::Request& req, http::Connection& conn, ModelHost& ho
                 resp.set("timings", timings_json(st));
                 conn.respond_json(200, resp.dump());
             }
-            log::info("chat %s: prompt %d tokens (%d cached) at %.1f tok/s, generated %d tokens at %.2f tok/s, %s",
+            log::info("chat %s: prompt %d tokens (%d cached) at %.1f tok/s, generated %d tokens at %.2f tok/s, %s%s",
                       id.c_str(), st.n_prompt, st.n_cached, st.prefill_tps(), st.n_generated, st.decode_tps(),
-                      st.finish_reason.c_str());
+                      finish_reason(st), parser.tool_calls().empty() ? "" : (", " + std::to_string(parser.tool_calls().size()) + " tool call(s)").c_str());
             if (const std::optional<basalt::CacheStats> cs = tr.backend().expert_cache_stats()) {
                 log::info("chat %s: experts hit rate %.1f%% since load, %.0f MiB streamed, cache %u/%u blobs", id.c_str(),
                           100.0 * cs->hit_rate(), static_cast<double>(cs->bytes_read) / (1024.0 * 1024.0), cs->slots_used,
@@ -436,6 +411,10 @@ int main(int argc, char** argv) {
                 options.alias = tools::next_value(argc, argv, i);
             } else if (arg == "--sleep-idle-seconds") {
                 options.idle_seconds = tools::to_int(tools::next_value(argc, argv, i), "--sleep-idle-seconds");
+            } else if (arg == "--reasoning-effort") {
+                const std::string level = tools::next_value(argc, argv, i);
+                options.reasoning_effort = parse_reasoning_effort(level);
+                if (!options.reasoning_effort) throw std::invalid_argument("--reasoning-effort must be low, medium, high or xhigh");
             } else if (arg == "-h" || arg == "--help") {
                 usage();
                 return 0;

@@ -1,5 +1,6 @@
 // Test helpers: an in-memory GGUF writer, random quantized tensors and a tiny
-// synthetic Llama/Qwen2 model that exercises every supported weight type.
+// synthetic Llama / Qwen2 / Muse Glimmer model that exercises every supported
+// weight type.
 #pragma once
 
 #include <cstdint>
@@ -53,6 +54,12 @@ public:
         u32(static_cast<uint32_t>(GgufValueType::Int32));
         u64(v.size());
         bytes(v.data(), v.size() * 4);
+    }
+    void add_bool_array(const std::string& k, const std::vector<bool>& v) {
+        key(k, GgufValueType::Array);
+        u32(static_cast<uint32_t>(GgufValueType::Bool));
+        u64(v.size());
+        for (const bool b : v) kv_.push_back(b ? 1 : 0);
     }
     // Array of `outer` arrays, each holding `inner` uint8 values.
     void add_nested_u8_array(const std::string& k, size_t outer, size_t inner) {
@@ -223,6 +230,56 @@ inline std::vector<uint8_t> random_tensor(GgmlType type, int64_t cols, int64_t r
             }
             break;
         }
+        case GgmlType::Q4_K: {
+            auto* b = reinterpret_cast<BlockQ4_K*>(data.data());
+            for (int64_t i = 0; i < n_blocks; ++i) {
+                b[i].d = h(mag(rng) * scale / (63.0f * 8.0f));
+                b[i].dmin = h(mag(rng) * scale / (63.0f * 2.0f));
+                for (uint8_t& q : b[i].scales) q = static_cast<uint8_t>(byte(rng));
+                for (uint8_t& q : b[i].qs) q = static_cast<uint8_t>(byte(rng));
+            }
+            break;
+        }
+        case GgmlType::Q5_K: {
+            auto* b = reinterpret_cast<BlockQ5_K*>(data.data());
+            for (int64_t i = 0; i < n_blocks; ++i) {
+                b[i].d = h(mag(rng) * scale / (63.0f * 16.0f));
+                b[i].dmin = h(mag(rng) * scale / (63.0f * 2.0f));
+                for (uint8_t& q : b[i].scales) q = static_cast<uint8_t>(byte(rng));
+                for (uint8_t& q : b[i].qh) q = static_cast<uint8_t>(byte(rng));
+                for (uint8_t& q : b[i].qs) q = static_cast<uint8_t>(byte(rng));
+            }
+            break;
+        }
+        case GgmlType::IQ3_XXS: {
+            auto* b = reinterpret_cast<BlockIQ3_XXS*>(data.data());
+            for (int64_t i = 0; i < n_blocks; ++i) {
+                b[i].d = h(mag(rng) * scale / (8.0f * 62.0f));
+                for (uint8_t& q : b[i].qs) q = static_cast<uint8_t>(byte(rng));
+            }
+            break;
+        }
+        case GgmlType::IQ3_S: {
+            auto* b = reinterpret_cast<BlockIQ3_S*>(data.data());
+            for (int64_t i = 0; i < n_blocks; ++i) {
+                b[i].d = h(mag(rng) * scale / (31.0f * 15.0f));
+                for (uint8_t& q : b[i].qs) q = static_cast<uint8_t>(byte(rng));
+                for (uint8_t& q : b[i].qh) q = static_cast<uint8_t>(byte(rng));
+                for (uint8_t& q : b[i].signs) q = static_cast<uint8_t>(byte(rng));
+                for (uint8_t& q : b[i].scales) q = static_cast<uint8_t>(byte(rng));
+            }
+            break;
+        }
+        case GgmlType::IQ2_S: {
+            auto* b = reinterpret_cast<BlockIQ2_S*>(data.data());
+            for (int64_t i = 0; i < n_blocks; ++i) {
+                b[i].d = h(mag(rng) * scale / (4.0f * 43.0f));
+                for (uint8_t& q : b[i].qs) q = static_cast<uint8_t>(byte(rng));
+                for (uint8_t& q : b[i].qh) q = static_cast<uint8_t>(byte(rng));
+                for (uint8_t& q : b[i].scales) q = static_cast<uint8_t>(byte(rng));
+            }
+            break;
+        }
     }
     return data;
 }
@@ -248,16 +305,24 @@ struct TinyModelSpec {
     int n_ff = 512;
     int n_head = 8;
     int n_head_kv = 2;
+    int head_dim = 0;  // 0: n_embd / n_head
     bool tied = false;
     bool biases = false;
     bool rope_freqs = false;
     GgmlType embd_type = GgmlType::Q8_0;
     GgmlType output_type = GgmlType::Q6_K;
-    // Types of wq, wk, wv, wo, gate, up, down, cycled across layers.
+    // Types of wq, wk, wv, wo, gate, up, down (and attn_gate for Muse
+    // Glimmer), cycled across layers.
     std::vector<GgmlType> layer_types = {GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4_1, GgmlType::Q5_0,
                                          GgmlType::Q5_1, GgmlType::Q6_K, GgmlType::Q4_0, GgmlType::F16,
                                          GgmlType::F32,  GgmlType::Q4_0, GgmlType::Q4_0, GgmlType::Q4_0,
                                          GgmlType::Q4_0, GgmlType::Q6_K};
+    // Muse Glimmer: sliding window, per-layer pattern (true = sliding),
+    // logit scale and final softcap.
+    int n_swa = 0;
+    std::vector<bool> swa_pattern;
+    float logit_scale = 1.0f;
+    float softcap = 0.0f;
     uint32_t seed = 42;
 };
 
@@ -308,8 +373,9 @@ inline void write_tiny_model(const std::string& path, const TinyModelSpec& s) {
     std::mt19937 rng(s.seed);
     GgufWriter w;
     const int n_vocab = 320;
-    const int head_dim = s.n_embd / s.n_head;
+    const int head_dim = s.head_dim > 0 ? s.head_dim : s.n_embd / s.n_head;
     const std::string a = s.arch;
+    const bool muse = a == "muse-glimmer";
     w.add_string("general.architecture", a);
     w.add_string("general.name", "tiny-" + a);
     w.add_u32(a + ".block_count", static_cast<uint32_t>(s.n_layer));
@@ -320,6 +386,16 @@ inline void write_tiny_model(const std::string& path, const TinyModelSpec& s) {
     w.add_u32(a + ".attention.head_count_kv", static_cast<uint32_t>(s.n_head_kv));
     w.add_f32(a + ".attention.layer_norm_rms_epsilon", 1e-6f);
     w.add_f32(a + ".rope.freq_base", 10000.0f);
+    if (s.head_dim > 0) {
+        w.add_u32(a + ".attention.key_length", static_cast<uint32_t>(head_dim));
+        w.add_u32(a + ".attention.value_length", static_cast<uint32_t>(head_dim));
+    }
+    if (muse) {
+        w.add_u32(a + ".attention.sliding_window", static_cast<uint32_t>(s.n_swa));
+        w.add_bool_array(a + ".attention.sliding_window_pattern", s.swa_pattern);
+        w.add_f32(a + ".logit_scale", s.logit_scale);
+        w.add_f32(a + ".final_logit_softcapping", s.softcap);
+    }
     add_tiny_tokenizer(w, n_vocab);
 
     std::uniform_real_distribution<float> norm_w(0.8f, 1.2f);
@@ -364,6 +440,13 @@ inline void write_tiny_model(const std::string& path, const TinyModelSpec& s) {
             vec(b + "attn_q.bias", q_dim, false);
             vec(b + "attn_k.bias", kv_dim, false);
             vec(b + "attn_v.bias", kv_dim, false);
+        }
+        if (muse) {
+            vec(b + "attn_q_norm.weight", head_dim, true);
+            vec(b + "attn_k_norm.weight", head_dim, true);
+            mat(b + "attn_gate.weight", next_type(), s.n_embd, q_dim, 0.15f);
+            vec(b + "post_attention_norm.weight", s.n_embd, true);
+            vec(b + "post_ffw_norm.weight", s.n_embd, true);
         }
     }
     w.write(path);

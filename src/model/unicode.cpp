@@ -48,6 +48,16 @@ CharClass classify(uint32_t cp) {
 
 bool is_mark(uint32_t cp) { return cp >= 0x300 && in_ranges(kMarkRanges, cp); }
 
+bool is_lowercase(uint32_t cp) {
+    if (cp < 0x80) return cp >= 'a' && cp <= 'z';
+    return in_ranges(kLowercaseRanges, cp);
+}
+
+bool is_uppercase(uint32_t cp) {
+    if (cp < 0x80) return cp >= 'A' && cp <= 'Z';
+    return in_ranges(kUppercaseRanges, cp);
+}
+
 size_t utf8_sequence_length(uint8_t lead) {
     if (lead < 0x80) return 1;
     if ((lead & 0xE0) == 0xC0) return 2;
