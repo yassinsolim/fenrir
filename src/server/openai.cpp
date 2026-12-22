@@ -85,8 +85,11 @@ std::string parse_chat_request(std::string_view body, ChatRequest& out) {
             const std::string& c = choice->as_string();
             if (c == "none") {
                 out.options.tools.clear();
-            } else if (c != "auto" && c != "required") {
-                return "tool_choice must be none, auto, required or a function";
+            } else if (c == "required") {
+                // Generation is not constrained to emit a call, so "required" cannot be honored.
+                return "tool_choice 'required' is not supported; use 'auto', 'none', or a specific function";
+            } else if (c != "auto") {
+                return "tool_choice must be none, auto or a function";
             }
         } else if (choice->is_object()) {
             const json::Value* fn = choice->find("function");

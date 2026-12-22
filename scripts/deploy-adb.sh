@@ -15,7 +15,7 @@
 #   --ctx N            KV cache context length for --serve (default: 4096)
 #   --idle N           --sleep-idle-seconds for --serve (default: 300)
 #   --alias NAME       model id the server reports (default: model file name)
-#   --test             push and run test_gguf_tokenizer and test_parity
+#   --test             push and run test_gguf_tokenizer, test_parity, test_stq and test_chat
 #   --build-dir DIR    Android build directory (default: build-android)
 #   --remote-dir DIR   install directory on the device (default: /data/local/tmp/fenrir)
 set -euo pipefail
@@ -60,7 +60,7 @@ fi
 
 BINARIES=(fenrir-run fenrir-bench fenrir-serve)
 if [[ $RUN_TESTS -eq 1 ]]; then
-    BINARIES+=(test_gguf_tokenizer test_parity)
+    BINARIES+=(test_gguf_tokenizer test_parity test_stq test_chat)
 fi
 for bin in "${BINARIES[@]}"; do
     if [[ ! -f "$BUILD_DIR/$bin" ]]; then
@@ -97,7 +97,7 @@ if [[ -n "$MODEL" ]]; then
 fi
 
 if [[ $RUN_TESTS -eq 1 ]]; then
-    "${ADB[@]}" shell "cd $REMOTE && export TMPDIR=$REMOTE && ./test_gguf_tokenizer && ./test_parity"
+    "${ADB[@]}" shell "cd $REMOTE && export TMPDIR=$REMOTE && ./test_gguf_tokenizer && ./test_parity && ./test_stq && ./test_chat"
 fi
 
 if [[ $SERVE -eq 1 ]]; then

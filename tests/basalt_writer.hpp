@@ -93,6 +93,9 @@ struct TinyQwen4 {
     int n_vocab = 264;  // output rows; the tokenizer holds 260 tokens
     int n_tokens = 260;  // 256 bytes, <|endoftext|>, <|im_start|>, <|im_end|>, "Ġt"
     int32_t eos = 258;
+    // Write the routed experts as the last section, so truncating the file
+    // cuts off expert reads only.
+    bool experts_last = false;
 };
 
 namespace detail {
@@ -385,12 +388,13 @@ inline void write_tiny_qwen4(const std::string& path, const TinyQwen4& m = {}, u
     w.add("dense_i8", dense_i8.bytes);
     w.add("hc_fp8", hc_fp8.bytes);
     w.add("head_i8", head.bytes);
-    w.add("experts", experts.bytes);
+    if (!m.experts_last) w.add("experts", experts.bytes);
     w.add("experts.layout", layout);
     w.add("gguf", gguf.bytes);
     w.add("tokenizer/vocab.json", vocab);
     w.add("tokenizer/merges.txt", "#version: 0.2\n" + detail::byte_token(' ') + " t\n");
     w.add("tokenizer/token_type.json", types);
+    if (m.experts_last) w.add("experts", experts.bytes);
     w.write(path);
 }
 

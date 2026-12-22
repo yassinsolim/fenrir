@@ -3,6 +3,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -28,6 +29,9 @@ struct GenerationParams {
     // Emit control tokens as their text (e.g. "<|message|>") instead of
     // nothing, for chat formats whose replies they structure.
     bool render_special = false;
+    // Polled before every prefill chunk and decode step; returning true stops
+    // the request with finish_reason "cancelled" (e.g. the client left).
+    std::function<bool()> should_cancel;
 };
 
 struct GenerationStats {
@@ -81,7 +85,12 @@ public:
 
 private:
     Transformer() = default;
-    int32_t evaluate(const int32_t* tokens, int n, bool want_logits, Sampler* sampler);
+    // Runs tokens at the end of the cache in max_batch chunks; with
+    // want_logits, returns the token sampled from the last one's logits
+    // (-1 otherwise). Returns nullopt, keeping the chunks already run, when
+    // `should_cancel` fires before a chunk.
+    std::optional<int32_t> evaluate(const int32_t* tokens, int n, bool want_logits, Sampler* sampler,
+                                    const std::function<bool()>& should_cancel = {});
 
     std::unique_ptr<Model> model_;  // GGUF files only
     std::unique_ptr<Backend> backend_;

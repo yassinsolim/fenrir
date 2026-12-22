@@ -125,12 +125,14 @@ std::unique_ptr<Transformer> Transformer::load(const TransformerOptions& options
     return tr;
 }
 
-int32_t Transformer::evaluate(const int32_t* tokens, int n, bool want_logits, Sampler* sampler) {
+std::optional<int32_t> Transformer::evaluate(const int32_t* tokens, int n, bool want_logits, Sampler* sampler,
+                                             const std::function<bool()>& should_cancel) {
     int32_t next = -1;
     const int batch = backend_->max_batch();
     const bool greedy = sampler == nullptr || sampler->greedy();
     try {
         for (int i = 0; i < n; i += batch) {
+            if (should_cancel && should_cancel()) return std::nullopt;  // cached_ holds the chunks already run
             const int m = std::min(batch, n - i);
             const int pos = static_cast<int>(cached_.size());
             const bool last = want_logits && i + m == n;
@@ -164,16 +166,28 @@ GenerationStats Transformer::generate(const std::vector<int32_t>& prompt, const 
     size_t common = 0;
     while (common < cached_.size() && common < prompt.size() && cached_[common] == prompt[common]) ++common;
     if (common == prompt.size()) --common;  // the last prompt token must run to produce logits
+    if (!backend_->can_rewind_to(cached_.size(), common)) {
+        log::debug("the cache no longer holds the window before position %zu: replaying the prompt", common);
+        common = 0;
+        reset();
+    }
     cached_.resize(common);
     st.n_cached = static_cast<int>(common);
 
     Sampler sampler(params.sampling);
     const double t0 = now_seconds();
-    int32_t next = evaluate(prompt.data() + common, static_cast<int>(prompt.size() - common), true, &sampler);
+    const std::optional<int32_t> first =
+        evaluate(prompt.data() + common, static_cast<int>(prompt.size() - common), true, &sampler, params.should_cancel);
     st.prefill_seconds = now_seconds() - t0;
+    if (!first) {
+        st.finish_reason = "cancelled";
+        return st;
+    }
+    int32_t next = *first;
 
     TextEmitter emitter(params.stop, on_text);
     const double t1 = now_seconds();
+    bool cancelled = false;
     while (st.n_generated < params.max_tokens) {
         if (!params.ignore_eos && tokenizer().is_eog(next)) {
             st.finish_reason = "stop";
@@ -184,12 +198,17 @@ GenerationStats Transformer::generate(const std::vector<int32_t>& prompt, const 
         if (!emitter.push(control ? tokenizer().text(next) : tokenizer().decode_token(next))) break;
         if (st.n_generated == params.max_tokens || static_cast<int>(cached_.size()) >= n_ctx) break;
         const int32_t token = next;
-        next = evaluate(&token, 1, true, &sampler);
+        const std::optional<int32_t> sampled = evaluate(&token, 1, true, &sampler, params.should_cancel);
+        if (!sampled) {
+            cancelled = true;
+            break;
+        }
+        next = *sampled;
         ++st.n_decode;
     }
     emitter.finish();
     if (emitter.stopped()) st.finish_reason = "stop";
-    if (emitter.cancelled()) st.finish_reason = "cancelled";
+    if (cancelled || emitter.cancelled()) st.finish_reason = "cancelled";
     st.decode_seconds = now_seconds() - t1;
     return st;
 }
@@ -213,7 +232,7 @@ double Transformer::bench_decode(int n_tokens) {
     const double t0 = now_seconds();
     for (int i = 0; i < n_tokens; ++i) {
         const int32_t in = token;
-        token = evaluate(&in, 1, true, nullptr);
+        token = *evaluate(&in, 1, true, nullptr);
     }
     return now_seconds() - t0;
 }

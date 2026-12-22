@@ -231,7 +231,7 @@ only the second half of each chunk is scored. Use the same GGUF, text, `-c` and 
 
 The model loads on the first chat request (or `POST /models/load`) and unloads after
 `--sleep-idle-seconds` of inactivity. Prompt prefixes shared with the previous request are
-reused from the KV cache, and a client that disconnects mid-stream cancels generation.
+reused from the KV cache, and a client that disconnects cancels the request, even mid-prefill.
 
 **Tools and reasoning.** Tool definitions are rendered in each model family's own format
 (Muse Glimmer `<atem:function_calls>`, Qwen2.5 / ChatML `<tool_call>` JSON, Qwen 3.5
@@ -242,6 +242,7 @@ reused from the KV cache, and a client that disconnects mid-stream cancels gener
 - tool calls become OpenAI `tool_calls` (`call_...` ids, JSON `arguments` typed by the tool's
   schema), sent as one streamed delta per call, with `finish_reason: "tool_calls"`;
 - `tool_choice: "none"` hides the tools, a `{"type": "function", ...}` choice offers only that one;
+  `"required"` is rejected with a 400 (generation cannot be forced to emit a call);
 - `reasoning_effort` (`low`, `medium`, `high`, `xhigh`) sets Muse Glimmer's reasoning strength;
   `--reasoning-effort` sets the default for requests without one.
 

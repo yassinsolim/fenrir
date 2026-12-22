@@ -16,6 +16,8 @@
 #include <thread>
 #include <vector>
 
+#include <unistd.h>
+
 #include "basalt/basalt_file.hpp"
 #include "basalt/bpe_tokenizer.hpp"
 #include "basalt/expert_cache.hpp"
@@ -849,6 +851,35 @@ TEST_CASE("engine: repeated, extended, rewound, shortened and reset prompts matc
     e.forward(r.data(), static_cast<int>(r.size()), 0, out.data());
     CHECK(same_bits(out.data(), fresh_logits(path, r, o).data(), kTinyVocab));
     CHECK_THROWS(e.forward(p.data(), 1, 40, out.data()));  // skipping positions is refused
+}
+
+TEST_CASE("engine: an expert read that fails mid-layer leaves no stale routing; the retry matches a fresh engine") {
+    const std::string path = temp_path("tiny-qwen4-experts-last.basalt");
+    TinyQwen4 m;
+    m.experts_last = true;
+    write_tiny_qwen4(path, m);
+    std::mt19937 rng(53);
+    const BackendOptions o = tiny_options(64, 3, 64ull << 20);
+    const std::vector<int32_t> p = random_tokens(rng, 24);
+    const std::vector<float> ref = fresh_logits(path, p, o);
+    uint64_t experts_at = 0;
+    {
+        const BasaltFile f(path);
+        experts_at = f.section("experts").offset;
+    }
+    Qwen4Engine e(path, o);  // nothing cached yet: the first MoE layer reads its experts from the file
+    std::vector<float> out(kTinyVocab);
+    CHECK_EQ(::truncate(path.c_str(), static_cast<off_t>(experts_at)), 0);  // every expert read now fails
+    CHECK_THROWS(e.forward(p.data(), static_cast<int>(p.size()), 0, out.data()));
+    CHECK_EQ(e.n_past(), 0);
+    write_tiny_qwen4(path, m);  // the same bytes again, in the file the engine holds open
+    e.forward(p.data(), static_cast<int>(p.size()), 0, out.data());
+    CHECK(same_bits(out.data(), ref.data(), kTinyVocab));
+    // and a different request after the recovered one
+    const std::vector<int32_t> q = random_tokens(rng, 17);
+    e.forward(q.data(), static_cast<int>(q.size()), 0, out.data());
+    CHECK(same_bits(out.data(), fresh_logits(path, q, o).data(), kTinyVocab));
+    std::remove(path.c_str());
 }
 
 TEST_CASE("engine: chat turns through Transformer::generate reuse the prefix and match a fresh model") {

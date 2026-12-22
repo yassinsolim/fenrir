@@ -229,6 +229,9 @@ void handle_chat(const http::Request& req, http::Connection& conn, ModelHost& ho
             }
             chat.gen.max_tokens = chat.max_tokens < 0 ? room : std::min(chat.max_tokens, room);
             chat.gen.render_special = tmpl.needs_control_tokens();
+            // A client that hangs up stops the request between prefill chunks
+            // and decode steps, releasing the model for the next one.
+            chat.gen.should_cancel = [&conn] { return conn.peer_closed(); };
             ChatOutputParser parser(tmpl.format(), chat.options.tools);
             const auto finish_reason = [&](const GenerationStats& st) -> const char* {
                 if (!parser.tool_calls().empty()) return "tool_calls";
@@ -285,10 +288,9 @@ void handle_chat(const http::Request& req, http::Connection& conn, ModelHost& ho
                     conn.send_event("[DONE]");
                 }
             } else {
-                int pieces = 0;
                 st = tr.generate(tokens, chat.gen, [&](std::string_view piece) {
                     parser.push(piece);
-                    return ++pieces % 16 != 0 || !conn.peer_closed();
+                    return true;
                 });
                 parser.finish();
                 json::Value message = json::Value::object();

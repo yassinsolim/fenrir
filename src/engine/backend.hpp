@@ -58,6 +58,16 @@ public:
     // of n_vocab floats (perplexity, parity checks).
     virtual void forward_all(const int32_t* tokens, int n, int pos, float* logits) = 0;
 
+    // Whether the cache, after positions [0, current_len) ran, still holds
+    // what positions from target_len on attend to, so the next forward() may
+    // start at target_len < current_len. False when later positions overwrote
+    // them (sliding-window rings): the caller must replay from position 0.
+    virtual bool can_rewind_to(size_t current_len, size_t target_len) const {
+        (void)current_len;
+        (void)target_len;
+        return true;
+    }
+
     // Bytes of weights one decode step streams, in this backend's layout.
     virtual size_t decode_bytes() const = 0;
     // Memory held by this backend: weights it copied, KV cache and scratch.

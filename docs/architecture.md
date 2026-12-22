@@ -51,7 +51,8 @@ Muse Glimmer layers run the same blocks with its extras: Q/K head norms before R
 the sliding-window layers apply), a sigmoid gate multiplied into the attention output, RMSNorms
 on both block outputs and the scaled, softcapped lm_head. A sliding-window layer caches
 `n_swa + max_batch` positions in a ring (position p in slot p mod ring), which holds the window
-of every token of one batch.
+of every token of one batch. A prompt edit far enough behind the end that later positions
+overwrote its window (`Backend::can_rewind_to`) replays the prompt from position 0.
 
 When the weights exceed the page-cache budget left by the KV cache and scratch,
 `plan_weight_residency()` keeps a prefix of layers cached and the backend streams the rest:
@@ -136,7 +137,8 @@ connection, `Content-Length` and chunked request bodies with strict size validat
 Server-Sent Events responses). `openai.cpp` parses chat requests (messages with tool calls,
 tool results and reasoning, `tools`, `tool_choice`, `reasoning_effort`, sampling).
 `fenrir-serve` serializes generation, loads the model on the first request and a reaper thread
-unloads it after the idle timeout; a client disconnect cancels the running generation.
+unloads it after the idle timeout; a client disconnect cancels the running request between
+prefill chunks and decode steps.
 
 ## Validation
 

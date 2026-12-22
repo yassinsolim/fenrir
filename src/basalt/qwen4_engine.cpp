@@ -914,6 +914,7 @@ std::optional<CacheStats> Qwen4Engine::expert_cache_stats() const { return cache
 void Qwen4Engine::reset_cache_stats() { cache_->reset_stats(); }
 
 void Qwen4Engine::reset_state() {
+    for (auto& v : sc_->by_expert) v.clear();
     for (auto& v : st_->gdn) std::fill(v.begin(), v.end(), 0.0f);
     for (auto& v : st_->conv) std::fill(v.begin(), v.end(), 0.0f);
     for (auto& v : st_->idx_tail) std::fill(v.begin(), v.end(), 0.0f);
@@ -1411,6 +1412,15 @@ void Qwen4Engine::moe_layer(int layer, int n_tok) {
     // Routed experts, grouped by expert: each blob is pinned once per chunk.
     const int n_slots = n_tok * k;
     std::vector<int32_t> unique;
+    // Empties the per-expert slot lists however the layer ends: an expert read
+    // that throws must not leave stale slots for the next call.
+    struct ClearLists {
+        std::vector<std::vector<int32_t>>& by_expert;
+        const std::vector<int32_t>& ids;
+        ~ClearLists() {
+            for (const int32_t e : ids) by_expert[static_cast<size_t>(e)].clear();
+        }
+    } clear_lists{s.by_expert, unique};
     for (int sl = 0; sl < n_slots; ++sl) {
         const int32_t e = s.top_ids[static_cast<size_t>(sl)];
         std::vector<int32_t>& list = s.by_expert[static_cast<size_t>(e)];
@@ -1554,7 +1564,6 @@ void Qwen4Engine::moe_layer(int layer, int n_tok) {
             blobs[static_cast<size_t>(u)] = nullptr;
         }
     }
-    for (const int32_t e : unique) s.by_expert[static_cast<size_t>(e)].clear();
 
     // bo = sum_k w_k part_k + sigmoid(shared gate) shared; R += bo * 2 sigmoid(inj / hc).
     pool_->parallel_for(n_tok, 1, [&](int64_t b, int64_t e, int) {

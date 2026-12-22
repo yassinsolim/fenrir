@@ -530,6 +530,12 @@ TEST_CASE("openai: requests carry tools, tool_choice, reasoning effort, tool his
         openai::ChatRequest out;
         if (openai::parse_chat_request(bad, out).empty()) fail(__FILE__, __LINE__, "accepted " + bad);
     }
+    {
+        // "required" cannot be enforced, so it is refused rather than treated as "auto".
+        openai::ChatRequest out;
+        CHECK_EQ(openai::parse_chat_request(with(R"(, "tool_choice": "required")"), out),
+                 "tool_choice 'required' is not supported; use 'auto', 'none', or a specific function");
+    }
 
     const std::vector<ChatToolCall> calls = {{"call_1", "f", "{\"a\":1}"}, {"call_2", "g", "{}"}};
     CHECK_EQ(openai::tool_calls_json(calls, 0, false).dump(),

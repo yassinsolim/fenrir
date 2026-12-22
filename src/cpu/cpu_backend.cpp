@@ -63,6 +63,18 @@ public:
         output(0, n, logits);
     }
 
+    // A sliding-window layer's ring of kv_len_ slots keeps only the latest
+    // positions: rewinding is safe while none of the window before target_len
+    // was overwritten by the positions run since.
+    bool can_rewind_to(size_t current_len, size_t target_len) const override {
+        if (target_len == 0 || current_len <= target_len) return true;
+        const size_t oldest = target_len > static_cast<size_t>(c_.n_swa) ? target_len - static_cast<size_t>(c_.n_swa) : 0;
+        for (int il = 0; il < c_.n_layer; ++il) {
+            if (c_.is_swa(il) && current_len - oldest > static_cast<size_t>(kv_len_[static_cast<size_t>(il)])) return false;
+        }
+        return true;
+    }
+
     size_t decode_bytes() const override { return model_.decode_bytes(); }
 
     size_t memory_bytes() const override {

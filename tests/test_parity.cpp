@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <random>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "basalt/stq_kernels.hpp"
@@ -13,6 +15,7 @@
 #include "common/thread_pool.hpp"
 #include "cpu/cpu_kernels.hpp"
 #include "engine/backend.hpp"
+#include "engine/transformer.hpp"
 #include "gguf_writer.hpp"
 #include "model/model.hpp"
 #include "model/quant.hpp"
@@ -221,6 +224,44 @@ constexpr GgmlType kAllTypes[] = {GgmlType::Q4_0, GgmlType::Q4_1,    GgmlType::Q
                                   GgmlType::Q8_0, GgmlType::Q4_K,    GgmlType::Q5_K,  GgmlType::Q6_K,
                                   GgmlType::IQ3_XXS, GgmlType::IQ3_S, GgmlType::IQ2_S, GgmlType::F16,
                                   GgmlType::F32};
+
+TransformerOptions tiny_transformer(const std::string& path) {
+    TransformerOptions to;
+    to.model_path = path;
+    to.backend = BackendKind::Cpu;
+    to.backend_options.n_ctx = 64;
+    to.backend_options.max_batch = 4;
+    to.backend_options.n_threads = 3;
+    return to;
+}
+
+GenerationParams greedy(int max_tokens) {
+    GenerationParams gp;
+    gp.max_tokens = max_tokens;
+    gp.sampling.temperature = 0.0f;
+    gp.ignore_eos = true;
+    return gp;
+}
+
+GenerationStats run_generate(Transformer& tr, const std::vector<int32_t>& prompt, const GenerationParams& gp,
+                             std::string* text = nullptr) {
+    return tr.generate(prompt, gp, [text](std::string_view piece) {
+        if (text != nullptr) text->append(piece);
+        return true;
+    });
+}
+
+// The logits of `probe` at `pos`, straight from the backend: two caches that
+// hold the same keys and values give the same bits.
+std::vector<float> probe_logits(Transformer& tr, int pos, int32_t probe) {
+    std::vector<float> out(static_cast<size_t>(tr.n_vocab()));
+    tr.backend().forward(&probe, 1, pos, out.data());
+    return out;
+}
+
+bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
 
 }  // namespace
 
@@ -890,6 +931,82 @@ TEST_CASE("model: CPU backend matches the FP64 reference (muse-glimmer: SWA ring
     wide->forward(prompt.data(), 16, 0, nullptr);
     wide->forward(prompt.data() + 16, 8, 16, logits.data());
     expect(compare(logits.data(), prefill.data(), logits.size()), 1e-6, 0.999999999, "16-token batches vs 4-token batches");
+
+    // The rings keep only the latest positions: a rewind may reuse them while
+    // the window before the target (with a position of margin) survived.
+    CHECK(cpu->can_rewind_to(30, 26) && cpu->can_rewind_to(30, 0) && cpu->can_rewind_to(12, 30));
+    CHECK(!cpu->can_rewind_to(30, 25) && !cpu->can_rewind_to(30, 12));
+    CHECK(wide->can_rewind_to(28, 12) && !wide->can_rewind_to(29, 12));  // 21 slots
+
+    // Transformer::generate() edits a prompt inside the window and far behind
+    // it; either way the cache ends up equal to a fresh model's, bit for bit.
+    const TransformerOptions to = tiny_transformer(path);
+    const GenerationParams gp = greedy(1);  // the prompt alone fills the cache
+    const std::vector<int32_t> a = random_tokens(32, c.n_vocab, 19);
+    const std::vector<int32_t> other = random_tokens(10, c.n_vocab, 18);
+    std::vector<int32_t> edit_near(a.begin(), a.begin() + 28);
+    edit_near.insert(edit_near.end(), other.begin(), other.begin() + 4);
+    std::vector<int32_t> edit_far(a.begin(), a.begin() + 12);
+    edit_far.insert(edit_far.end(), other.begin() + 4, other.end());
+    const auto fresh_probe = [&to, &gp](const std::vector<int32_t>& prompt, int32_t probe) {
+        std::unique_ptr<Transformer> fresh = Transformer::load(to);
+        CHECK_EQ(run_generate(*fresh, prompt, gp).n_cached, 0);
+        return probe_logits(*fresh, static_cast<int>(prompt.size()), probe);
+    };
+    std::unique_ptr<Transformer> tr = Transformer::load(to);
+    CHECK_EQ(run_generate(*tr, a, gp).n_cached, 0);
+    CHECK_EQ(run_generate(*tr, edit_near, gp).n_cached, 28);  // positions 23-27 are still in the rings
+    CHECK(same_bits(probe_logits(*tr, 32, a[0]), fresh_probe(edit_near, a[0])));
+    CHECK_EQ(run_generate(*tr, edit_far, gp).n_cached, 0);  // positions 7-11 were overwritten: replayed from 0
+    CHECK(same_bits(probe_logits(*tr, 18, a[1]), fresh_probe(edit_far, a[1])));
+}
+
+TEST_CASE("engine: a request cancelled mid-prefill keeps its finished chunks; the next one is exact") {
+    TinyModelSpec spec;
+    spec.seed = 4242;
+    const std::string path = temp_path("tiny-llama-cancel.gguf");
+    write_tiny_model(path, spec);
+    const TransformerOptions to = tiny_transformer(path);  // 4-token chunks
+    std::unique_ptr<Transformer> tr = Transformer::load(to);
+    const std::vector<int32_t> prompt = random_tokens(20, tr->n_vocab(), 23);
+
+    GenerationParams gp = greedy(4);
+    int polls = 0;
+    gp.should_cancel = [&polls] { return ++polls > 2; };  // two of the five chunks run
+    bool emitted = false;
+    GenerationStats st = tr->generate(prompt, gp, [&emitted](std::string_view) {
+        emitted = true;
+        return true;
+    });
+    CHECK_EQ(st.finish_reason, std::string("cancelled"));
+    CHECK_EQ(st.n_generated, 0);
+    CHECK_EQ(st.n_decode, 0);
+    CHECK_EQ(polls, 3);
+    CHECK(!emitted);
+
+    // The next request reuses the two finished chunks and matches a fresh model.
+    gp.should_cancel = nullptr;
+    std::string text;
+    st = run_generate(*tr, prompt, gp, &text);
+    CHECK_EQ(st.n_cached, 8);
+    CHECK_EQ(st.n_generated, 4);
+    CHECK_EQ(st.finish_reason, std::string("length"));
+    std::unique_ptr<Transformer> fresh = Transformer::load(to);
+    std::string fresh_text;
+    const GenerationStats fst = run_generate(*fresh, prompt, gp, &fresh_text);
+    CHECK_EQ(text, fresh_text);
+    const int end = st.n_prompt + st.n_decode;
+    CHECK_EQ(end, fst.n_prompt + fst.n_decode);
+    CHECK(same_bits(probe_logits(*tr, end, prompt[0]), probe_logits(*fresh, end, prompt[0])));
+
+    // Cancelling between decode steps keeps the tokens already produced.
+    polls = 0;
+    gp.should_cancel = [&polls] { return ++polls > 2; };  // the last prompt token, then one decode step
+    st = run_generate(*fresh, prompt, gp);
+    CHECK_EQ(st.finish_reason, std::string("cancelled"));
+    CHECK_EQ(st.n_generated, 2);
+    CHECK_EQ(st.n_decode, 1);
+    std::remove(path.c_str());
 }
 
 TEST_CASE("model: OpenCL backend matches the FP64 reference (prefill, decode, long context)") {
