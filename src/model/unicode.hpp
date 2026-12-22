@@ -17,6 +17,10 @@ enum class CharClass : uint8_t {
 
 CharClass classify(uint32_t cp);
 
+// \p{M} (nonspacing, spacing and enclosing marks). classify() reports marks as
+// Other; the Qwen 3.5 family pre-tokenizer groups them with letters.
+bool is_mark(uint32_t cp);
+
 // Decodes the UTF-8 sequence at s[pos] and advances `pos`. An invalid or
 // truncated sequence decodes as U+FFFD and consumes one byte.
 uint32_t decode_utf8(std::string_view s, size_t& pos);

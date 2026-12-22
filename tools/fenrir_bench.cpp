@@ -6,11 +6,14 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include "basalt/basalt_file.hpp"
+#include "basalt/stq_kernels.hpp"
 #include "cli.hpp"
 #include "common/cpu_info.hpp"
 #include "common/fp16.hpp"
@@ -31,8 +34,10 @@ namespace {
 
 void usage() {
     std::fprintf(stderr,
-                 "usage: fenrir-bench                       hardware roofline (bandwidth, Q4_0 decode GEMV and prefill GEMM)\n"
+                 "usage: fenrir-bench                       hardware roofline (bandwidth, Q4_0 decode GEMV and prefill GEMM,\n"
+                 "                                          STQ-PAIR1 expert GEMV)\n"
                  "       fenrir-bench -m model.gguf [opts]  prompt processing (pp) and generation (tg) speed\n"
+                 "       fenrir-bench -m model.basalt [opts] the same for a .basalt pack, with expert cache hit rates\n"
                  "       fenrir-bench -m model.gguf --parity [--prompt TEXT] [-n N] [gates]\n"
                  "       fenrir-bench -m model.gguf --perplexity FILE [-c N] [-b N] [--chunks N]\n\n"
                  "%s"
@@ -72,6 +77,38 @@ Parity compare(const float* got, const double* ref, size_t n) {
     p.cosine = dot / (std::sqrt(ng) * std::sqrt(nr) + 1e-30);
     return p;
 }
+
+// Random STQ-PAIR1 matrix shaped like a Qwen4-35B-A3B routed-expert gate
+// (512 x 2048 at rate 40, 2.5 bits per weight) with an already prepared
+// activation, and its FP64 product with the exact fp16 weights.
+struct StqProblem {
+    static constexpr int kIn = 2048;
+    static constexpr int kOut = 512;
+    static constexpr int kRate = 40;
+    std::vector<uint8_t> w;
+    std::vector<float> x;
+    std::vector<double> ref;
+
+    StqProblem() {
+        std::mt19937 rng(4321);
+        std::uniform_int_distribution<int> byte(0, 255);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        w.resize(static_cast<size_t>(basalt::stq_matrix_bytes(kRate, kIn, kOut)));
+        for (uint8_t& b : w) b = static_cast<uint8_t>(byte(rng));
+        x.resize(kIn);
+        for (float& v : x) v = nd(rng);
+        std::vector<float> inner(static_cast<size_t>(kIn) * kOut);
+        basalt::stq_dequant(w.data(), kIn, kOut, kRate, inner.data());
+        ref.resize(kOut);
+        for (int r = 0; r < kOut; ++r) {
+            double acc = 0.0;
+            for (int k = 0; k < kIn; ++k) acc += static_cast<double>(inner[static_cast<size_t>(r) * kIn + k]) * x[static_cast<size_t>(k)];
+            ref[static_cast<size_t>(r)] = acc;
+        }
+    }
+    double bytes() const { return static_cast<double>(w.size()); }
+    int copies() const { return static_cast<int>((128ull << 20) / w.size()) + 1; }
+};
 
 // Random Q4_0 matrix shaped like a 7B FFN projection (M=11008, K=4096).
 struct GemvProblem {
@@ -173,6 +210,32 @@ void cpu_roofline(int threads) {
     const double dt = (now_seconds() - t0) / iters;
     std::printf("  Q4_0 GEMV %dx%d         %7.2f GB/s  (%.3f ms)  parity vs FP64: max_abs %.5f, cos %.6f\n",
                 GemvProblem::kM, GemvProblem::kK, prob.bytes() / dt / 1e9, dt * 1e3, p.max_abs, p.cosine);
+
+    // STQ-PAIR1 routed-expert GEMV (.basalt packs): 15-bit activations, exact integer decode.
+    {
+        const StqProblem sp;
+        static basalt::StqAct act;
+        basalt::stq_quantize(sp.x.data(), StqProblem::kIn, act);
+        const std::vector<std::vector<uint8_t>> mats(static_cast<size_t>(sp.copies()), sp.w);
+        std::vector<float> ys(StqProblem::kOut);
+        const auto run = [&](const std::vector<uint8_t>& w) {
+            pool.parallel_for(StqProblem::kOut, 64, [&](int64_t b, int64_t e, int) {
+                basalt::stq_pair1_rows(w.data(), StqProblem::kIn, StqProblem::kRate, act, ys.data(), static_cast<int>(b),
+                                       static_cast<int>(e));
+            });
+        };
+        run(mats[0]);
+        const Parity ps = compare(ys.data(), sp.ref.data(), ys.size());
+        for (const auto& m : mats) run(m);
+        const int stq_iters = 200;
+        const double ts = now_seconds();
+        for (int i = 0; i < stq_iters; ++i) run(mats[static_cast<size_t>(i) % mats.size()]);
+        const double dts = (now_seconds() - ts) / stq_iters;
+        std::printf("  STQ-PAIR1 GEMV %dx%d r%d  %7.2f GB/s  (%.3f ms, %.2f Gweights/s)  parity vs FP64: max_abs %.5f, cos %.6f  [%s]\n",
+                    StqProblem::kOut, StqProblem::kIn, StqProblem::kRate, sp.bytes() / dts / 1e9, dts * 1e3,
+                    static_cast<double>(StqProblem::kIn) * StqProblem::kOut / dts / 1e9, ps.max_abs, ps.cosine,
+                    basalt::stq_neon_enabled() ? "NEON" : "portable");
+    }
 }
 
 void opencl_roofline() {
@@ -314,6 +377,44 @@ void opencl_roofline() {
                     kM, kK, kTokens, 2.0 * kM * kK * kTokens / dt_gemm / 1e9, dt_gemm * 1e3, dt * kTokens / dt_gemm,
                     pg.max_abs, pg.cosine, g.local[0], g.local[1], g.global[1] / g.local[1]);
     }
+
+    // STQ-PAIR1 routed-expert GEMV (.basalt packs) on fp32 activations.
+    {
+        cl::Kernel k = ctx->kernel("gemv_stq_pair1_f32");
+        if (k.max_work_group() < 128) {
+            std::printf("  STQ-PAIR1 GEMV: skipped (work-groups of %zu < 128)\n", k.max_work_group());
+            return;
+        }
+        const StqProblem sp;
+        std::vector<cl::Buffer> mats;
+        for (int c = 0; c < sp.copies(); ++c) {
+            mats.push_back(ctx->buffer(sp.w.size(), cl::CL_MEM_READ_ONLY));
+            ctx->write(mats.back(), sp.w.data(), sp.w.size());
+        }
+        cl::Buffer x = ctx->buffer(sp.x.size() * 4, cl::CL_MEM_READ_ONLY);
+        cl::Buffer y = ctx->buffer(static_cast<size_t>(StqProblem::kOut) * 4);
+        ctx->write(x, sp.x.data(), sp.x.size() * 4);
+        const size_t global = static_cast<size_t>(StqProblem::kOut / 16) * 128;
+        const size_t local = 128;
+        const auto launch = [&](size_t c) {
+            ctx->args(k, mats[c], x, y, StqProblem::kIn, StqProblem::kRate);
+            ctx->launch(k, 1, &global, &local);
+        };
+        launch(0);
+        std::vector<float> out(StqProblem::kOut);
+        ctx->read(y, out.data(), out.size() * 4);
+        const Parity p = compare(out.data(), sp.ref.data(), out.size());
+        for (size_t c = 0; c < mats.size(); ++c) launch(c);
+        ctx->finish();
+        const int iters = 200;
+        const double t0 = now_seconds();
+        for (int i = 0; i < iters; ++i) launch(static_cast<size_t>(i) % mats.size());
+        ctx->finish();
+        const double dt = (now_seconds() - t0) / iters;
+        std::printf("  STQ-PAIR1 GEMV %dx%d r%d  %7.2f GB/s  (%.3f ms)  parity vs FP64: max_abs %.5f, cos %.6f  "
+                    "[gemv_stq_pair1_f32, wg 128]\n",
+                    StqProblem::kOut, StqProblem::kIn, StqProblem::kRate, sp.bytes() / dt / 1e9, dt * 1e3, p.max_abs, p.cosine);
+    }
 }
 
 struct Sample {
@@ -330,11 +431,33 @@ Sample summarize(const std::vector<double>& v) {
     return s;
 }
 
+// Routed-expert cache counters between two snapshots.
+struct CacheDelta {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t bytes = 0;
+
+    void add(const basalt::CacheStats& before, const basalt::CacheStats& after) {
+        hits += after.hits - before.hits;
+        misses += after.misses - before.misses;
+        bytes += after.bytes_read - before.bytes_read;
+    }
+    std::string summary(double tokens) const {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "hit rate %5.1f%%, %7.1f MiB/token streamed",
+                      hits + misses > 0 ? 100.0 * static_cast<double>(hits) / static_cast<double>(hits + misses) : 0.0,
+                      static_cast<double>(bytes) / (1024.0 * 1024.0) / std::max(1.0, tokens));
+        return buf;
+    }
+};
+
 void model_bench(const tools::CommonArgs& common, const std::vector<BackendKind>& kinds, int n_prompt, int n_gen, int reps) {
+    const bool basalt_pack = basalt::is_basalt_file(common.model);
     std::printf("| %-28s | %9s | %-7s | %7s | %20s | %9s |\n", "model", "size", "backend", "test", "t/s", "GB/s");
     std::printf("| %.28s | %.9s | %.7s | %.7s | %.20s | %.9s |\n", "------------------------------", "----------",
                 "--------", "--------", "---------------------", "----------");
     for (const BackendKind kind : kinds) {
+        const char* label = basalt_pack ? "basalt" : backend_name(kind);
         TransformerOptions options;
         options.model_path = common.model;
         options.backend = kind;
@@ -343,32 +466,44 @@ void model_bench(const tools::CommonArgs& common, const std::vector<BackendKind>
         try {
             tr = Transformer::load(options);
         } catch (const std::exception& e) {
-            std::printf("| %-28s | %9s | %-7s | skipped: %s\n", "", "", backend_name(kind), e.what());
+            std::printf("| %-28s | %9s | %-7s | skipped: %s\n", "", "", label, e.what());
             continue;
         }
-        const std::string name = tr->config().name.substr(0, 28);
-        const double size_mib = static_cast<double>(tr->model().gguf().file_size()) / (1024.0 * 1024.0);
-        log::info("%s: %s", backend_name(kind), tr->backend().description().c_str());
+        const std::string name = tr->name().substr(0, 28);
+        const double size_mib = static_cast<double>(tr->file_bytes()) / (1024.0 * 1024.0);
+        log::info("%s: %s", label, tr->backend().description().c_str());
 
         tr->bench_prefill(std::min(n_prompt, 16));  // warm-up: kernels, caches, page-in
         tr->bench_decode(4);
 
+        const auto cache = [&tr] { return tr->backend().expert_cache_stats().value_or(basalt::CacheStats{}); };
+        CacheDelta pp_cache, tg_cache;
         std::vector<double> pp, tg;
         for (int r = 0; r < reps; ++r) {
+            const basalt::CacheStats c0 = cache();
             pp.push_back(n_prompt / tr->bench_prefill(n_prompt));
+            pp_cache.add(c0, cache());
             tr->bench_prefill(1);
+            const basalt::CacheStats c1 = cache();
             tg.push_back(n_gen / tr->bench_decode(n_gen));
+            tg_cache.add(c1, cache());
         }
         const Sample spp = summarize(pp);
         const Sample stg = summarize(tg);
         const double gbps = stg.mean * static_cast<double>(tr->backend().decode_bytes()) / 1e9;
         char test[32];
         std::snprintf(test, sizeof(test), "pp%d", n_prompt);
-        std::printf("| %-28s | %5.0f MiB | %-7s | %7s | %11.2f ± %6.2f | %9s |\n", name.c_str(), size_mib, backend_name(kind),
-                    test, spp.mean, spp.stddev, "");
+        std::printf("| %-28s | %5.0f MiB | %-7s | %7s | %11.2f ± %6.2f | %9s |\n", name.c_str(), size_mib, label, test,
+                    spp.mean, spp.stddev, "");
         std::snprintf(test, sizeof(test), "tg%d", n_gen);
-        std::printf("| %-28s | %5.0f MiB | %-7s | %7s | %11.2f ± %6.2f | %9.2f |\n", name.c_str(), size_mib,
-                    backend_name(kind), test, stg.mean, stg.stddev, gbps);
+        std::printf("| %-28s | %5.0f MiB | %-7s | %7s | %11.2f ± %6.2f | %9.2f |\n", name.c_str(), size_mib, label, test,
+                    stg.mean, stg.stddev, gbps);
+        if (const std::optional<basalt::CacheStats> cs = tr->backend().expert_cache_stats()) {
+            std::printf("  experts pp%d: %s\n", n_prompt, pp_cache.summary(static_cast<double>(n_prompt) * reps).c_str());
+            std::printf("  experts tg%d: %s\n", n_gen, tg_cache.summary(static_cast<double>(n_gen) * reps).c_str());
+            std::printf("  expert cache: %u/%u blobs in %.0f MiB\n", cs->slots_used, cs->slots_cap,
+                        static_cast<double>(cs->slab_bytes) / (1024.0 * 1024.0));
+        }
         std::fflush(stdout);
     }
 }
@@ -385,6 +520,10 @@ struct ParityGates {
 // that feed both backends the CPU's greedy token. The verdict is printed
 // against explicit gates.
 int parity(const tools::CommonArgs& common, const std::string& prompt, int steps, const ParityGates& gates) {
+    if (basalt::is_basalt_file(common.model)) {
+        throw std::invalid_argument("--parity compares the CPU and OpenCL backends of a GGUF model; .basalt packs run on "
+                                    "the CPU engine only (use --perplexity to check one)");
+    }
     const auto model = Model::load(common.model);
     BackendOptions bo = tools::backend_options(common);
     bo.n_ctx = std::min(resolve_context(bo.n_ctx, model->config().n_ctx_train), 2048);
@@ -481,19 +620,21 @@ double log_softmax(const float* logits, size_t n, int32_t token) {
 // token replaced by BOS (when the model adds one), and only positions
 // [n_ctx/2, n_ctx - 1) are scored, each predicting the next token.
 int perplexity(const tools::CommonArgs& common, const std::string& path, int max_chunks) {
-    const auto model = Model::load(common.model);
-    BackendOptions bo = tools::backend_options(common);
-    bo.n_ctx = resolve_context(bo.n_ctx, model->config().n_ctx_train);
-    const int n_ctx = bo.n_ctx;
-    bo.max_batch = std::min(bo.max_batch, n_ctx);
-    const auto backend = create_backend(common.backend, *model, bo);
-    log::info("%s: %s", backend_name(common.backend), backend->description().c_str());
+    TransformerOptions options;
+    options.model_path = common.model;
+    options.backend = common.backend;
+    options.backend_options = tools::backend_options(common);
+    if (common.n_ctx > 0) options.backend_options.max_batch = std::min(options.backend_options.max_batch, common.n_ctx);
+    const auto tr = Transformer::load(options);
+    Backend* backend = &tr->backend();
+    const int n_ctx = backend->n_ctx();
+    log::info("%s: %s", tools::device_label(common), backend->description().c_str());
 
     std::ifstream file(path, std::ios::binary);
     if (!file) throw std::runtime_error("cannot read " + path);
     std::stringstream text;
     text << file.rdbuf();
-    const Tokenizer& tk = model->tokenizer();
+    const Tokenizer& tk = tr->tokenizer();
     const double t_tok = now_seconds();
     const std::vector<int32_t> tokens = tk.encode(text.str(), tk.add_bos(), false);
     log::info("tokenized %s: %zu tokens in %.2f s", path.c_str(), tokens.size(), now_seconds() - t_tok);
@@ -504,10 +645,10 @@ int perplexity(const tools::CommonArgs& common, const std::string& path, int max
     int n_chunk = static_cast<int>(tokens.size() / static_cast<size_t>(n_ctx));
     if (max_chunks > 0) n_chunk = std::min(n_chunk, max_chunks);
     const int first = n_ctx / 2;
-    const auto n_vocab = static_cast<size_t>(model->config().n_vocab);
+    const auto n_vocab = static_cast<size_t>(tr->n_vocab());
     const int batch = backend->max_batch();
     std::printf("perplexity: %d chunks of %d tokens (scoring the last %d of each), batch %d, %s backend\n", n_chunk,
-                n_ctx, n_ctx - first - 1, batch, backend_name(common.backend));
+                n_ctx, n_ctx - first - 1, batch, tools::device_label(common));
 
     std::vector<float> logits(static_cast<size_t>(batch) * n_vocab);
     std::vector<int32_t> chunk(static_cast<size_t>(n_ctx));
@@ -615,7 +756,9 @@ int main(int argc, char** argv) {
             return perplexity(common, ppl_file, ppl_chunks);
         }
         std::vector<BackendKind> kinds;
-        if (all_backends) {
+        if (basalt::is_basalt_file(common.model)) {
+            kinds = {BackendKind::Cpu};  // one engine for .basalt packs
+        } else if (all_backends) {
             kinds = {BackendKind::OpenCL, BackendKind::Cpu};
         } else {
             kinds = {common.backend};

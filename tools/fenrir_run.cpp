@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -30,7 +31,7 @@ constexpr int kChatDefaultMaxTokens = 1024;
 
 void usage() {
     std::fprintf(stderr,
-                 "usage: fenrir-run -m model.gguf [-p \"prompt\"] [options]\n"
+                 "usage: fenrir-run -m model.gguf|model.basalt [-p \"prompt\"] [options]\n"
                  "       without -p (or with -I), fenrir-run starts an interactive chat\n\n"
                  "%s"
                  "  -p, --prompt TEXT      prompt text (one-shot generation)\n"
@@ -154,7 +155,7 @@ class ChatRepl {
 public:
     ChatRepl(Transformer& tr, Palette pal, std::string system, GenerationParams gen, int max_tokens)
         : tr_(tr),
-          tmpl_(ChatTemplate::detect(tr.model())),
+          tmpl_(tr.chat_template()),
           pal_(pal),
           system_(std::move(system)),
           gen_(std::move(gen)),
@@ -238,7 +239,7 @@ private:
     void print_header() const {
         std::printf("\n%sfenrir%s %schat%s\n", pal_.accent(), pal_.reset(), pal_.dim(), pal_.reset());
         rule();
-        field("model", tr_.model().summary());
+        field("model", tr_.summary());
         field("backend", tr_.backend().description());
         field("context", strf("%d tokens | template %s | loaded in %.2f s", tr_.backend().n_ctx(), tmpl_.name(),
                                 tr_.load_seconds()));
@@ -414,6 +415,7 @@ private:
         const std::string erase = "\r" + std::string(status.size(), ' ') + "\r";
 
         std::string reply;
+        const std::optional<basalt::CacheStats> cache0 = tr_.backend().expert_cache_stats();
         const double t0 = now_seconds();
         GenerationStats st;
         g_interrupted = 0;
@@ -469,6 +471,11 @@ private:
         if (st.n_cached > 0) prefill += strf(", %d cached", st.n_cached);
         add(prefill + ")");
         add(strf("decode %.2f tok/s (%d tok)", st.decode_tps(), st.n_generated));
+        if (const std::optional<basalt::CacheStats> cache1 = tr_.backend().expert_cache_stats(); cache0 && cache1) {
+            const uint64_t hits = cache1->hits - cache0->hits, misses = cache1->misses - cache0->misses;
+            add(strf("experts %.0f%% cached, %.0f MiB read", hits + misses > 0 ? 100.0 * hits / (hits + misses) : 0.0,
+                     static_cast<double>(cache1->bytes_read - cache0->bytes_read) / (1024.0 * 1024.0)));
+        }
         constexpr int kBarWidth = 12;
         const std::string bar = kv_bar(kv_used_, n_ctx, kBarWidth);
         parts.emplace_back("KV " + bar, 3 + kBarWidth + 2 + static_cast<int>(strf(" %d/%d", kv_used_, n_ctx).size()));
@@ -492,6 +499,16 @@ private:
                                totals_.decode_seconds, decode_tps, gbps));
         field("KV cache", kv_bar(kv_used_, n_ctx, 20) + pal_.reset());
         field("memory", strf("%.1f MiB held by the backend", static_cast<double>(tr_.backend().memory_bytes()) / (1024.0 * 1024.0)));
+        if (const std::optional<basalt::CacheStats> cs = tr_.backend().expert_cache_stats()) {
+            const long tokens = std::max(1L, totals_.prompt_tokens + totals_.decode_steps);
+            field("experts", strf("LRU cache %u/%u blobs in %.0f MiB, hit rate %.1f%% (%llu hits, %llu misses)",
+                                  cs->slots_used, cs->slots_cap, static_cast<double>(cs->slab_bytes) / (1024.0 * 1024.0),
+                                  100.0 * cs->hit_rate(), static_cast<unsigned long long>(cs->hits),
+                                  static_cast<unsigned long long>(cs->misses)));
+            field("streamed", strf("%.1f MiB from storage since load, %.1f MiB per token this session",
+                                   static_cast<double>(cs->bytes_read) / (1024.0 * 1024.0),
+                                   static_cast<double>(cs->bytes_read) / (1024.0 * 1024.0) / static_cast<double>(tokens)));
+        }
         field("sampling", sampling_summary());
         field("system", system_.empty() ? std::string("(none)") : system_);
     }
@@ -569,7 +586,7 @@ int main(int argc, char** argv) {
         if (interactive || prompt.empty()) {
             Palette pal;
             pal.on = color_wanted(no_color);
-            std::printf("%sloading %s on %s...%s\n", pal.dim(), common.model.c_str(), backend_name(common.backend),
+            std::printf("%sloading %s on %s...%s\n", pal.dim(), common.model.c_str(), tools::device_label(common),
                         pal.reset());
             std::fflush(stdout);
             const auto tr = Transformer::load(options);
@@ -579,12 +596,12 @@ int main(int argc, char** argv) {
         }
 
         const auto tr = Transformer::load(options);
-        log::info("model: %s", tr->model().summary().c_str());
+        log::info("model: %s", tr->summary().c_str());
         log::info("backend: %s, loaded in %.2f s", tr->backend().description().c_str(), tr->load_seconds());
 
         std::string text = prompt;
         if (chat) {
-            const ChatTemplate tmpl = ChatTemplate::detect(tr->model());
+            const ChatTemplate& tmpl = tr->chat_template();
             std::vector<ChatMessage> messages;
             if (!system.empty()) messages.push_back({"system", system});
             messages.push_back({"user", prompt});
@@ -606,6 +623,12 @@ int main(int argc, char** argv) {
                   st.prefill_tps());
         log::info("decode: %d tokens in %.3f s (%.2f tok/s, %.1f GB/s effective weight bandwidth), finish: %s",
                   st.n_decode, st.decode_seconds, st.decode_tps(), gbps, st.finish_reason.c_str());
+        if (const std::optional<basalt::CacheStats> cs = tr->backend().expert_cache_stats()) {
+            log::info("experts: hit rate %.1f%% (%llu hits, %llu misses), %.1f MiB streamed, cache %u/%u blobs in %.0f MiB",
+                      100.0 * cs->hit_rate(), static_cast<unsigned long long>(cs->hits),
+                      static_cast<unsigned long long>(cs->misses), static_cast<double>(cs->bytes_read) / (1024.0 * 1024.0),
+                      cs->slots_used, cs->slots_cap, static_cast<double>(cs->slab_bytes) / (1024.0 * 1024.0));
+        }
         return 0;
     } catch (const std::exception& e) {
         log::error("%s", e.what());

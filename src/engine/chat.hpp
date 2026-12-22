@@ -15,6 +15,7 @@ struct ChatMessage {
 
 enum class ChatFormat {
     ChatMl,  // <|im_start|>role ... <|im_end|> (Qwen2.5, SmolLM2)
+    Qwen35,  // ChatML with Qwen 3.5 / Qwen4 thinking blocks, thinking off (empty <think></think>)
     Llama3,  // <|start_header_id|>role<|end_header_id|> ... <|eot_id|>
     Llama2,  // [INST] ... [/INST]
     Plain,   // "User: ...\nAssistant:" for models without a chat template

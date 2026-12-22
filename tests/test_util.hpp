@@ -35,6 +35,19 @@ inline void fail(const char* file, int line, const std::string& what) {
     ++failures();
 }
 
+// A scratch file path: $TMPDIR/fenrir-test-<name>.
+inline std::string temp_path(const std::string& name) {
+#if defined(__ANDROID__)
+    constexpr const char* kDefaultTmp = "/data/local/tmp";  // Android has no /tmp
+#else
+    constexpr const char* kDefaultTmp = "/tmp";
+#endif
+    const char* dir = std::getenv("TMPDIR");
+    std::string base = dir != nullptr && *dir != '\0' ? dir : kDefaultTmp;
+    if (base.back() != '/') base += '/';
+    return base + "fenrir-test-" + name;
+}
+
 inline int run_all() {
     int failed_cases = 0;
     for (const Case& c : registry()) {

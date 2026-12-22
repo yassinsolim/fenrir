@@ -46,6 +46,8 @@ CharClass classify(uint32_t cp) {
     return CharClass::Other;
 }
 
+bool is_mark(uint32_t cp) { return cp >= 0x300 && in_ranges(kMarkRanges, cp); }
+
 size_t utf8_sequence_length(uint8_t lead) {
     if (lead < 0x80) return 1;
     if ((lead & 0xE0) == 0xC0) return 2;

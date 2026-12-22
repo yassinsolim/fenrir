@@ -818,6 +818,128 @@ __kernel void gqa_attention_prefill(__global const float* q, __global const half
 }
 
 // ---------------------------------------------------------------------------
+// STQ-PAIR1 routed-expert matrices of .basalt packs (port of the reference
+// Metal kernels). A matrix W = diag(svh) H inner H diag(suh): stq_fwht128_f32
+// prepares x_prep = H(suh * x) and finishes y = H(y_inner) * svh per block of
+// 128 values; gemv_stq_pair1_f32 computes y_inner = inner * x_prep from the
+// pair-major tiles [n_out/32][n_in/16][2][rate halfwords].
+//
+// Each 16-bit codeword decodes to two weights, each the fp16 sum of the two
+// fp16 halves of the masked product times 4096. The halves have exponent
+// fields 0..3 (mostly fp16 subnormals), so the sum is formed exactly in
+// integer units of 2^-24 and rounded like the fp16 addition (ties to even):
+// the same bits on every device, whatever its fp16 denormal support.
+// ---------------------------------------------------------------------------
+
+__constant uint4 kStqPairRows[21] = {
+    (uint4)(0x58F41BF3u, 3u, 0x8ED78C13u, 0x8EEE8C03u),   (uint4)(0x58F41BF3u, 3u, 0x8ED78C13u, 0x8EEE8C03u),
+    (uint4)(0x7AA2BE15u, 3u, 0x8ED78C13u, 0x8ECE8C03u),   (uint4)(0x7B229E11u, 3u, 0x8ED78C13u, 0x8ECE8C03u),
+    (uint4)(0x3B22BE15u, 3u, 0x8ED78C13u, 0x8ECE8C03u),   (uint4)(0x46C63E17u, 19u, 0x8F9A8E6Eu, 0x8E258FFEu),
+    (uint4)(0x46C63E17u, 19u, 0x8F9A8E6Eu, 0x8E258FFEu),  (uint4)(0x46C63E17u, 19u, 0x8E6E8F9Au, 0x8E258FFEu),
+    (uint4)(0x46C63E17u, 19u, 0x8F9A8E6Eu, 0x8E258FFEu),  (uint4)(0xF75D60FFu, 19u, 0x8E6E8F9Au, 0x8E258FFEu),
+    (uint4)(0xF75D60FFu, 19u, 0x8E6E8F9Au, 0x8E258FFEu),  (uint4)(0xF75D60FFu, 19u, 0x8E6E8F9Au, 0x8E258FFEu),
+    (uint4)(0xF75D60FFu, 19u, 0x8E6E8F9Au, 0x8E258FFEu),  (uint4)(0xF75D60FFu, 19u, 0x8E6E8F9Au, 0x8E258FFEu),
+    (uint4)(0xF75D60FFu, 19u, 0x8E6E8F9Au, 0x8E258FFEu),  (uint4)(0xF75D60FFu, 19u, 0x8E6E8F9Au, 0x8E258FFEu),
+    (uint4)(0x82439F67u, 19u, 0x8E6E8F9Au, 0x8E258FAEu),  (uint4)(0xE2C7FC0Du, 19u, 0x8F408FB0u, 0x8F918F89u),
+    (uint4)(0xE2C7FC0Du, 19u, 0x8F408FA0u, 0x8F118FC9u),  (uint4)(0xE2C7FC0Du, 19u, 0x8F408FA0u, 0x8F118FC9u),
+    (uint4)(0xE2C7FC0Du, 19u, 0x8F408FA0u, 0x8F118FC9u),
+};
+
+#define STQ_INV_SQRT_128 0.08838834764831845f
+
+// The 16-bit tail-biting window ending at bit `e` of a tile of `words` uint32 (MSB first).
+inline uint stq_window16(__global const uint* tile, const int words, const int e) {
+    const int hi = (e - 1) >> 5;
+    const int s = ((hi + 1) << 5) - e;
+    const uint w_hi = tile[hi];
+    if (s == 0) return w_hi & 0xFFFFu;
+    const uint w_lo = tile[hi == 0 ? words - 1 : hi - 1];
+    return ((w_hi >> s) | (w_lo << (32 - s))) & 0xFFFFu;
+}
+
+// An fp16 half with exponent field <= 3, in units of 2^-24.
+inline int stq_half_units(const uint raw, const uint mask_abs) {
+    const int x = (int)(raw & mask_abs);
+    const int u = x + (x > 2048 ? x - 2048 : 0);
+    const int mag = u + (u > 4096 ? u - 4096 : 0);
+    return (raw & 0x8000u) ? -mag : mag;
+}
+
+// A sum of two such halves rounded to fp16 precision, ties to even.
+inline int stq_round_f16(const int v) {
+    const int a = abs(v);
+    int r = a;
+    if (a >= 2048) {
+        const int k = a < 4096 ? 1 : (a < 8192 ? 2 : 3);
+        r = (a + ((1 << (k - 1)) - 1) + ((a >> k) & 1)) & ~((1 << k) - 1);
+    }
+    return v < 0 ? -r : r;
+}
+
+inline float2 stq_decode_pair(const uint cw, const uint4 pr) {
+    const uint prod = cw * pr.x;
+    const uint rot = pr.y == 19u ? ((prod << 19) | (prod >> 13)) : ((prod << 3) | (prod >> 29));
+    const int w0 = stq_round_f16(stq_half_units(prod & 0xFFFFu, pr.z & 0x0FFFu) + stq_half_units(prod >> 16, (pr.z >> 16) & 0x0FFFu));
+    const int w1 = stq_round_f16(stq_half_units(rot & 0xFFFFu, pr.w & 0x0FFFu) + stq_half_units(rot >> 16, (pr.w >> 16) & 0x0FFFu));
+    return (float2)((float)w0, (float)w1) * (1.0f / 4096.0f);
+}
+
+// y = H(x * scale) (scale_before != 0) or y = H(x) * scale per block of 128;
+// one work-group of 128 work-items per block, `scale` fp16. y may alias x.
+__kernel void stq_fwht128_f32(__global const float* x, __global const half* scale, __global float* y, const int n,
+                              const int scale_before) {
+    __local float buf[128];
+    const int tid = get_local_id(0);
+    const int i = get_group_id(0) * 128 + tid;
+    const float sc = vload_half(i, scale);
+    const float v = x[i];
+    buf[tid] = scale_before ? v * sc : v;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int h = 1; h < 128; h <<= 1) {
+        const float a = buf[tid];
+        const float b = buf[tid ^ h];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        buf[tid] = (tid & h) ? (b - a) : (a + b);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float r = buf[tid] * STQ_INV_SQRT_128;
+    y[i] = scale_before ? r : r * sc;
+}
+
+// y_inner = inner * x_prep: one work-group of 128 work-items per band of 16
+// output rows; work-item p decodes pair p of every input tile of the band
+// (inputs in0, in0 + 1 of output out), and the 8 partial sums of a row meet in
+// local memory.
+__kernel void gemv_stq_pair1_f32(__global const uint* w, __global const float* x_prep, __global float* y, const int n_in,
+                                 const int rate) {
+    __local float partial[16][8];
+    const int nt = get_group_id(0);
+    const int tid = get_local_id(0);
+    const int kt_n = n_in >> 4;
+    const int words = rate >> 1;
+    const uint4 pr = kStqPairRows[(rate - 24) >> 1];
+    __global const uint* band = w + (size_t)(nt >> 1) * kt_n * 2 * words + (size_t)(nt & 1) * words;
+    const int t = tid >> 2;
+    const int j0 = (tid & 3) << 1;
+    const int out = (t >> 2) + 8 * (j0 >> 2);
+    const int in0 = (t & 3) * 2 + ((j0 & 2) ? 8 : 0);
+    const int end_bit = ((2 * tid + 2) * rate) >> 4;
+    float acc = 0.0f;
+    for (int kt = 0; kt < kt_n; ++kt) {
+        const float2 wp = stq_decode_pair(stq_window16(band + (size_t)kt * 2 * words, words, end_bit), pr);
+        acc = fma(wp.x, x_prep[kt * 16 + in0], acc);
+        acc = fma(wp.y, x_prep[kt * 16 + in0 + 1], acc);
+    }
+    partial[out][in0 >> 1] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (tid < 16) {
+        float sum = 0.0f;
+        for (int i = 0; i < 8; ++i) sum += partial[tid][i];
+        y[nt * 16 + tid] = sum;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Benchmark: streaming read bandwidth.
 // ---------------------------------------------------------------------------
 

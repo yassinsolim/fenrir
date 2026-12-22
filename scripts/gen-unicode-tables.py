@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Regenerates src/model/unicode_tables.inc from Python's unicodedata module.
 
-The tokenizer's pre-tokenizers need the \\p{L} (letter) and \\p{N} (number)
-general categories for every code point. Run from the repository root:
+The tokenizer's pre-tokenizers need the \\p{L} (letter), \\p{N} (number) and
+\\p{M} (mark) general categories for every code point. Run from the repository root:
 
     python3 scripts/gen-unicode-tables.py > src/model/unicode_tables.inc
 """
@@ -40,4 +40,5 @@ print("// clang-format off")
 print()
 emit("kLetterRanges", ranges(lambda c: c.startswith("L")))
 emit("kNumberRanges", ranges(lambda c: c.startswith("N")))
+emit("kMarkRanges", ranges(lambda c: c.startswith("M")))
 print("// clang-format on")

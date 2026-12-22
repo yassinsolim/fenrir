@@ -75,6 +75,7 @@ ChatTemplate ChatTemplate::detect(const Model& model) {
 const char* ChatTemplate::name() const {
     switch (format_) {
         case ChatFormat::ChatMl: return "chatml";
+        case ChatFormat::Qwen35: return "qwen35";
         case ChatFormat::Llama3: return "llama3";
         case ChatFormat::Llama2: return "llama2";
         case ChatFormat::Plain: return "plain";
@@ -91,6 +92,23 @@ std::string ChatTemplate::render(const std::vector<ChatMessage>& messages) const
             if (!has_system && !default_system_.empty()) out += "<|im_start|>system\n" + default_system_ + "<|im_end|>\n";
             for (const ChatMessage& m : messages) out += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
             out += "<|im_start|>assistant\n";
+            break;
+        case ChatFormat::Qwen35:
+            // The Qwen 3.5 family template with enable_thinking=false: every
+            // assistant turn, past or opened here, carries an empty thinking
+            // block, so a later turn's prompt extends this one token for token.
+            if (!has_system && !default_system_.empty()) out += "<|im_start|>system\n" + default_system_ + "<|im_end|>\n";
+            for (const ChatMessage& m : messages) {
+                const std::string content = trim(m.content);
+                if (m.role != "assistant") {
+                    out += "<|im_start|>" + m.role + "\n" + content + "<|im_end|>\n";
+                } else if (content.rfind("<think>", 0) == 0) {
+                    out += "<|im_start|>assistant\n" + content + "<|im_end|>\n";
+                } else {
+                    out += "<|im_start|>assistant\n<think>\n\n</think>\n\n" + content + "<|im_end|>\n";
+                }
+            }
+            out += "<|im_start|>assistant\n<think>\n\n</think>\n\n";
             break;
         case ChatFormat::Llama3: {
             const std::string system = has_system ? trim(messages[0].content) : std::string();

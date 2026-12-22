@@ -45,14 +45,18 @@ struct CodepointText {
     std::vector<uint8_t> classes;
     std::vector<size_t> offsets;  // byte offset of each code point, plus the total length
 
-    explicit CodepointText(std::string_view text) {
+    // `marks_are_letters`: classify \p{M} as a letter, which turns the Qwen2
+    // rules into the Qwen 3.5 ones ([\p{L}\p{M}]+ runs, marks never punctuation).
+    CodepointText(std::string_view text, bool marks_are_letters) {
         cps.reserve(text.size());
         offsets.reserve(text.size() + 1);
         for (size_t pos = 0; pos < text.size();) {
             offsets.push_back(pos);
             const uint32_t cp = unicode::decode_utf8(text, pos);
             cps.push_back(cp);
-            classes.push_back(static_cast<uint8_t>(unicode::classify(cp)));
+            uint8_t cl = static_cast<uint8_t>(unicode::classify(cp));
+            if (marks_are_letters && cl == kOther && unicode::is_mark(cp)) cl = kLetter;
+            classes.push_back(cl);
         }
         offsets.push_back(text.size());
     }
@@ -262,33 +266,69 @@ Tokenizer Tokenizer::from_gguf(const GgufFile& gguf) {
 
     tk.finalize();
 
-    tk.eog_.assign(n, 0);
+    std::vector<int32_t> eog;
     for (const char* key : {"tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"}) {
-        if (const auto v = gguf.get_int(key); v && valid(static_cast<int32_t>(*v))) tk.eog_[static_cast<size_t>(*v)] = 1;
+        if (const auto v = gguf.get_int(key)) eog.push_back(static_cast<int32_t>(*v));
     }
-    if (tk.eos_ >= 0) tk.eog_[static_cast<size_t>(tk.eos_)] = 1;
-    for (size_t i = 0; i < n; ++i) {
-        if (is_eog_text(tk.texts_[i])) tk.eog_[i] = 1;
-    }
+    tk.mark_eog(eog);
 
     if (tk.kind_ == Kind::Bpe) {
         const std::vector<std::string_view> merges = gguf.get_string_array("tokenizer.ggml.merges");
         if (merges.empty()) throw std::runtime_error("BPE tokenizer has no tokenizer.ggml.merges");
-        tk.merges_.reserve(merges.size());
-        std::string joined;
-        for (size_t rank = 0; rank < merges.size(); ++rank) {
-            const std::string_view m = merges[rank];
-            const size_t sp = m.find(' ', 1);
-            if (sp == std::string_view::npos) continue;
-            const auto left = tk.find(m.substr(0, sp));
-            const auto right = tk.find(m.substr(sp + 1));
-            joined.assign(m.substr(0, sp)).append(m.substr(sp + 1));
-            const auto result = tk.find(joined);
-            if (!left || !right || !result) continue;
-            tk.merges_.emplace(merge_key(*left, *right), MergeResult{static_cast<int32_t>(rank), *result});
-        }
+        tk.set_merges(merges);
     }
     return tk;
+}
+
+Tokenizer Tokenizer::from_bpe(std::vector<std::string> tokens, std::vector<TokenType> types,
+                              const std::vector<std::string_view>& merges, PreSplit pre_split, int32_t bos, int32_t eos,
+                              bool add_bos) {
+    if (tokens.empty()) throw std::runtime_error("BPE vocabulary is empty");
+    if (types.size() != tokens.size()) throw std::runtime_error("BPE vocabulary: token and type counts differ");
+    if (merges.empty()) throw std::runtime_error("BPE vocabulary has no merges");
+    Tokenizer tk;
+    tk.kind_ = Kind::Bpe;
+    tk.pre_split_ = pre_split;
+    tk.texts_ = std::move(tokens);
+    tk.types_ = std::move(types);
+    tk.scores_.assign(tk.texts_.size(), 0.0f);
+    const auto valid = [&tk](int32_t id) { return id >= 0 && static_cast<size_t>(id) < tk.texts_.size(); };
+    tk.bos_ = valid(bos) ? bos : -1;
+    tk.eos_ = valid(eos) ? eos : -1;
+    tk.add_bos_ = add_bos && tk.bos_ >= 0;
+    tk.finalize();
+    tk.mark_eog({});
+    tk.set_merges(merges);
+    return tk;
+}
+
+void Tokenizer::mark_eog(const std::vector<int32_t>& extra) {
+    const size_t n = texts_.size();
+    eog_.assign(n, 0);
+    for (const int32_t id : extra) {
+        if (id >= 0 && static_cast<size_t>(id) < n) eog_[static_cast<size_t>(id)] = 1;
+    }
+    if (eos_ >= 0) eog_[static_cast<size_t>(eos_)] = 1;
+    for (size_t i = 0; i < n; ++i) {
+        if (is_eog_text(texts_[i])) eog_[i] = 1;
+    }
+}
+
+void Tokenizer::set_merges(const std::vector<std::string_view>& merges) {
+    merges_.clear();
+    merges_.reserve(merges.size());
+    std::string joined;
+    for (size_t rank = 0; rank < merges.size(); ++rank) {
+        const std::string_view m = merges[rank];
+        const size_t sp = m.find(' ', 1);
+        if (sp == std::string_view::npos) continue;
+        const auto left = find(m.substr(0, sp));
+        const auto right = find(m.substr(sp + 1));
+        joined.assign(m.substr(0, sp)).append(m.substr(sp + 1));
+        const auto result = find(joined);
+        if (!left || !right || !result) continue;
+        merges_.emplace(merge_key(*left, *right), MergeResult{static_cast<int32_t>(rank), *result});
+    }
 }
 
 void Tokenizer::finalize() {
@@ -459,7 +499,7 @@ void Tokenizer::encode_spm(std::string_view raw, std::vector<int32_t>& out) cons
 }
 
 void Tokenizer::encode_bpe(std::string_view text, std::vector<int32_t>& out) const {
-    const CodepointText cpt(text);
+    const CodepointText cpt(text, pre_split_ == PreSplit::Qwen35);
     const size_t n = cpt.size();
     std::vector<size_t> ends;
     ends.reserve(n / 3 + 1);
@@ -482,6 +522,7 @@ void Tokenizer::encode_bpe(std::string_view text, std::vector<int32_t>& out) con
             split_llama3(cpt, 0, n, 3, ends);
             break;
         case PreSplit::Qwen2:
+        case PreSplit::Qwen35:
             split_llama3(cpt, 0, n, 1, ends);
             break;
     }

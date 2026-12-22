@@ -36,9 +36,17 @@ public:
         DigitsGpt2,  // every digit on its own, then Gpt2 (SmolLM, StarCoder)
         Llama3,      // Llama 3: case-insensitive contractions, \p{N}{1,3}
         Qwen2,       // Llama3 rules with single digits
+        Qwen35,      // Qwen2 rules with \p{M} marks joined to letters (Qwen 3.5 / Qwen4)
     };
 
     static Tokenizer from_gguf(const GgufFile& gguf);
+
+    // A byte-level BPE vocabulary from plain lists (the tokenizer sections of
+    // a .basalt pack): `tokens` in id order with their `types`, and `merges`
+    // as "left right" lines in rank order. `bos` / `eos` may be -1.
+    static Tokenizer from_bpe(std::vector<std::string> tokens, std::vector<TokenType> types,
+                              const std::vector<std::string_view>& merges, PreSplit pre_split, int32_t bos, int32_t eos,
+                              bool add_bos);
 
     Kind kind() const { return kind_; }
     PreSplit pre_split() const { return pre_split_; }
@@ -71,6 +79,9 @@ private:
     };
 
     void finalize();
+    // Marks end-of-generation tokens: `extra` ids, EOS and the known end-of-turn texts.
+    void mark_eog(const std::vector<int32_t>& extra);
+    void set_merges(const std::vector<std::string_view>& merges);
     std::vector<Fragment> partition(std::string_view text, bool parse_special) const;
     void encode_spm(std::string_view text, std::vector<int32_t>& out) const;
     void encode_bpe(std::string_view text, std::vector<int32_t>& out) const;

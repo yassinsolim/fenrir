@@ -9,6 +9,8 @@
 #include <string>
 #include <string_view>
 
+#include "basalt/cache_stats.hpp"
+
 namespace fenrir {
 
 class Model;
@@ -28,6 +30,7 @@ struct BackendOptions {
     int n_ctx = kDefaultContext;  // KV cache positions
     int n_threads = 0;    // CPU worker threads; 0 = one per performance core
     int max_batch = 256;  // tokens per forward() call
+    uint64_t expert_cache_bytes = 0;  // .basalt packs: routed-expert cache; 0 = sized from free memory
 };
 
 class Backend {
@@ -59,6 +62,9 @@ public:
     virtual size_t decode_bytes() const = 0;
     // Memory held by this backend: weights it copied, KV cache and scratch.
     virtual size_t memory_bytes() const = 0;
+    // Counters of the routed-expert cache of backends that stream MoE
+    // weights from storage (.basalt packs); nullopt for the others.
+    virtual std::optional<basalt::CacheStats> expert_cache_stats() const { return std::nullopt; }
 
 protected:
     int n_ctx_ = 0;

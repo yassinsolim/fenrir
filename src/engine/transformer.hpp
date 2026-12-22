@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "engine/backend.hpp"
+#include "engine/chat.hpp"
 #include "engine/sampler.hpp"
 #include "model/model.hpp"
 
@@ -43,12 +44,19 @@ struct GenerationStats {
 
 class Transformer {
 public:
-    // Loads the model and creates the backend. Throws std::runtime_error.
+    // Loads the model and creates the backend: a GGUF file on the requested
+    // backend, or a .basalt pack (detected by its magic) on the CPU Qwen4
+    // engine. Throws std::runtime_error.
     static std::unique_ptr<Transformer> load(const TransformerOptions& options);
 
-    const Model& model() const { return *model_; }
-    const ModelConfig& config() const { return model_->config(); }
-    const Tokenizer& tokenizer() const { return model_->tokenizer(); }
+    const Tokenizer& tokenizer() const { return *tokenizer_; }
+    const ChatTemplate& chat_template() const { return chat_template_; }
+    // One-line model summary.
+    const std::string& summary() const { return summary_; }
+    // Model name for tables and logs.
+    const std::string& name() const { return name_; }
+    uint64_t file_bytes() const { return file_bytes_; }
+    int n_vocab() const { return n_vocab_; }
     Backend& backend() { return *backend_; }
     const Backend& backend() const { return *backend_; }
     double load_seconds() const { return load_seconds_; }
@@ -72,8 +80,14 @@ private:
     Transformer() = default;
     int32_t evaluate(const int32_t* tokens, int n, bool want_logits, Sampler* sampler);
 
-    std::unique_ptr<Model> model_;
+    std::unique_ptr<Model> model_;  // GGUF files only
     std::unique_ptr<Backend> backend_;
+    const Tokenizer* tokenizer_ = nullptr;
+    ChatTemplate chat_template_{ChatFormat::Plain};
+    std::string summary_;
+    std::string name_;
+    uint64_t file_bytes_ = 0;
+    int n_vocab_ = 0;
     std::vector<int32_t> cached_;  // tokens whose keys/values are in the cache
     std::vector<float> logits_;
     double load_seconds_ = 0.0;

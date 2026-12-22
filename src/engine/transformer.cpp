@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "basalt/basalt_file.hpp"
+#include "basalt/qwen4_engine.hpp"
 #include "common/log.hpp"
 #include "common/timer.hpp"
 
@@ -82,16 +84,35 @@ private:
 std::unique_ptr<Transformer> Transformer::load(const TransformerOptions& options) {
     const double t0 = now_seconds();
     std::unique_ptr<Transformer> tr(new Transformer());
-    tr->model_ = Model::load(options.model_path);
     BackendOptions bo = options.backend_options;
-    const int n_ctx_train = tr->config().n_ctx_train;
-    bo.n_ctx = resolve_context(bo.n_ctx, n_ctx_train);
-    if (n_ctx_train > 0 && bo.n_ctx > n_ctx_train) {
-        log::warn("--ctx %d exceeds the %d positions %s was trained on", bo.n_ctx, n_ctx_train,
-                  tr->config().name.c_str());
+    if (basalt::is_basalt_file(options.model_path)) {
+        if (options.backend != BackendKind::Cpu) log::debug(".basalt packs run on the CPU engine");
+        auto engine = std::make_unique<basalt::Qwen4Engine>(options.model_path, bo);
+        tr->tokenizer_ = &engine->tokenizer();
+        tr->chat_template_ = ChatTemplate(ChatFormat::Qwen35);
+        tr->summary_ = engine->summary();
+        const size_t slash = options.model_path.find_last_of('/');
+        tr->name_ = slash == std::string::npos ? options.model_path : options.model_path.substr(slash + 1);
+        if (tr->name_.size() > 7 && tr->name_.compare(tr->name_.size() - 7, 7, ".basalt") == 0) tr->name_.resize(tr->name_.size() - 7);
+        tr->file_bytes_ = engine->file_bytes();
+        tr->n_vocab_ = engine->config().n_vocab;
+        tr->backend_ = std::move(engine);
+    } else {
+        tr->model_ = Model::load(options.model_path);
+        const ModelConfig& config = tr->model_->config();
+        bo.n_ctx = resolve_context(bo.n_ctx, config.n_ctx_train);
+        if (config.n_ctx_train > 0 && bo.n_ctx > config.n_ctx_train) {
+            log::warn("--ctx %d exceeds the %d positions %s was trained on", bo.n_ctx, config.n_ctx_train, config.name.c_str());
+        }
+        tr->backend_ = create_backend(options.backend, *tr->model_, bo);
+        tr->tokenizer_ = &tr->model_->tokenizer();
+        tr->chat_template_ = ChatTemplate::detect(*tr->model_);
+        tr->summary_ = tr->model_->summary();
+        tr->name_ = config.name;
+        tr->file_bytes_ = tr->model_->gguf().file_size();
+        tr->n_vocab_ = config.n_vocab;
     }
-    tr->backend_ = create_backend(options.backend, *tr->model_, bo);
-    tr->logits_.resize(static_cast<size_t>(tr->config().n_vocab));
+    tr->logits_.resize(static_cast<size_t>(tr->n_vocab_));
     tr->load_seconds_ = now_seconds() - t0;
     return tr;
 }
@@ -100,17 +121,22 @@ int32_t Transformer::evaluate(const int32_t* tokens, int n, bool want_logits, Sa
     int32_t next = -1;
     const int batch = backend_->max_batch();
     const bool greedy = sampler == nullptr || sampler->greedy();
-    for (int i = 0; i < n; i += batch) {
-        const int m = std::min(batch, n - i);
-        const int pos = static_cast<int>(cached_.size());
-        const bool last = want_logits && i + m == n;
-        if (last && greedy) {
-            next = backend_->forward_argmax(tokens + i, m, pos);
-        } else {
-            backend_->forward(tokens + i, m, pos, last ? logits_.data() : nullptr);
-            if (last) next = sampler->sample(logits_.data(), config().n_vocab);
+    try {
+        for (int i = 0; i < n; i += batch) {
+            const int m = std::min(batch, n - i);
+            const int pos = static_cast<int>(cached_.size());
+            const bool last = want_logits && i + m == n;
+            if (last && greedy) {
+                next = backend_->forward_argmax(tokens + i, m, pos);
+            } else {
+                backend_->forward(tokens + i, m, pos, last ? logits_.data() : nullptr);
+                if (last) next = sampler->sample(logits_.data(), n_vocab_);
+            }
+            cached_.insert(cached_.end(), tokens + i, tokens + i + m);
         }
-        cached_.insert(cached_.end(), tokens + i, tokens + i + m);
+    } catch (...) {
+        cached_.clear();  // the backend may hold a partial pass: start the next prompt from scratch
+        throw;
     }
     return next;
 }

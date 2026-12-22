@@ -18,6 +18,11 @@ option(FENRIR_WERROR "Treat compiler warnings as errors" OFF)
 find_package(Threads REQUIRED)
 
 add_library(fenrir_core STATIC
+    src/basalt/basalt_file.cpp
+    src/basalt/bpe_tokenizer.cpp
+    src/basalt/expert_cache.cpp
+    src/basalt/qwen4_engine.cpp
+    src/basalt/stq_kernels.cpp
     src/common/cpu_info.cpp
     src/common/log.cpp
     src/common/memory.cpp
@@ -78,7 +83,7 @@ if(FENRIR_BUILD_TESTS)
     if(NOT CMAKE_CROSSCOMPILING)
         enable_testing()
     endif()
-    foreach(test_name test_gguf_tokenizer test_parity)
+    foreach(test_name test_gguf_tokenizer test_parity test_stq)
         fenrir_executable(${test_name} tests/${test_name}.cpp)
         if(NOT CMAKE_CROSSCOMPILING)
             add_test(NAME ${test_name} COMMAND ${test_name})

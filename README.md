@@ -26,6 +26,9 @@ an **ARM64 NEON `sdot` CPU backend** that doubles as the numerical reference.
 - **Fail-closed memory.** Before allocating, Fenrir compares weights + KV cache against
   `MemAvailable` (minus 1 GiB) and refuses with a suggested `--ctx` instead of taking the
   device down.
+- **35B MoE on 16 GB.** `.basalt` packs of Qwen4-35B-A3B (40 layers of Gated DeltaNet and
+  query-sparse attention, 256 experts, top-8) run on the CPU with the 2.4 GiB of dense weights
+  resident and the sub-4-bit STQ-PAIR1 experts streamed from UFS through a bounded LRU cache.
 
 ## Hardware matrix
 
@@ -97,10 +100,31 @@ fenrir-bench -m model.gguf           # pp / tg tokens per second and effective G
 fenrir-bench -m model.gguf --parity  # OpenCL vs CPU logit gate (exit status 0 = pass)
 fenrir-bench -m model.gguf --perplexity text.txt -c 512 --chunks 8
 fenrir-serve -m model.gguf --port 8080 --sleep-idle-seconds 300
+fenrir-run   -m model.basalt --chat --expert-cache-mb 4096   # Qwen4-35B-A3B .basalt pack
 ```
 
 `--ctx` defaults to 4096; `--ctx 0` means the trained context capped at 4096. A 131,072-token
 Llama 3.2 context would need ~15 GB of KV cache, so Fenrir never allocates it implicitly.
+
+### Qwen4-35B-A3B `.basalt` packs
+
+Every tool accepts a `.basalt` pack (detected by its `BASALTMF` magic) in place of a GGUF file.
+The pack runs on the CPU engine in `src/basalt`:
+
+- The `dense`, `dense_i8`, `hc_fp8` and `head_i8` sections (~2.4 GiB) load into RAM after the
+  memory check; the Q8_0 token embedding and the 11.5 GiB IQ4_NL per-layer n-gram table stay on
+  storage and are read row by row (16 n-gram rows per token, read while layer 0 runs).
+- Routed experts (~1.0-1.3 MB STQ-PAIR1 blobs, 1.5-4.0 bits per weight) are read with unbuffered
+  `pread()` into a fixed slab of LRU slots. `--expert-cache-mb N` sets the slab; without it the
+  slab is `MemAvailable` minus the resident bytes minus 1.5 GiB, clamped to [256 MiB, all experts].
+  `/stats` in the chat, `fenrir-bench -m model.basalt` and the run summary report the hit rate and
+  the MiB streamed.
+- The recurrent state (Gated DeltaNet and the n-gram conv history) cannot be rewound: a prompt
+  that leaves the previous one replays the shared prefix from position 0, so repeated, edited
+  and cleared conversations give the same tokens as a fresh process.
+- STQ-PAIR1, Hadamard, INT8 (`sdot`), FP8 E4M3 and BF16 kernels have NEON and portable
+  versions checked against FP64 and each other in `test_stq`; the Adreno OpenCL STQ-PAIR1
+  kernels (`stq_fwht128_f32`, `gemv_stq_pair1_f32`) are checked against FP64 in `test_parity`.
 
 ### Interactive chat
 
@@ -220,10 +244,11 @@ it after `--sleep-idle-seconds`, so the memory goes back to the game when the ag
 | `SmolLM2-135M-Instruct` | **Adreno 740 OpenCL** | **565–604 tok/s** (42-tok chat) | `65.32 tok/s` (`tg128`) | `6.24 GB/s` | PPL **`8.7652`** vs `llama.cpp` `8.7918`; parity PASS (`78/80`, worst cos `0.9951`) |
 | `Llama-3.2-3B-Instruct` | **ARM64 NEON `sdot`** (`-t 4`) | `19.34 tok/s` (`pp64`) | **12.68 tok/s** (`tg32`) | `24.27 GB/s` | Reference backend |
 | `Llama-3.2-3B-Instruct` | **Adreno 740 OpenCL** | **33.02 tok/s** (`pp256`) / `32.74` (`pp64`) | `12.48 tok/s` (`tg64`) | `24.62 GB/s` | Parity PASS (**`81/81`**, `100.0%`, worst cos **`0.9994`**, `0` mismatches) |
+| `Qwen4-35B-A3B-STQ-2.750bpw` (`.basalt`, 25.6 GiB) | **ARM64 NEON + LRU UFS Stream** (`-t 4`, `2.3 GiB` resident + auto `9.0 GiB` LRU cache) | **6.80 tok/s** (`pp32`) | **3.16–3.30 tok/s** (`tg32`) | `8.74 GB/s` (`95.5%` cache hit, `15.2 MiB/tok` UFS) | **41/41** on-device tests PASS; `1.12 s` load, zero swap/OOM |
 
-All 22 on-device unit & FP64 kernel parity tests (`test_gguf_tokenizer` 12/12, `test_parity` 10/10 across `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q6_K`, `F16`, `F32`, tiled GEMM, and query-tiled prefill attention) pass on Adreno 740, and the fail-closed `/proc/meminfo` memory guard cleanly refuses `--ctx 131072` on `Llama-3.2-3B-Instruct` with a suggested `--ctx`.
+All **41** on-device unit & FP64 kernel parity tests (`test_gguf_tokenizer` 12/12, `test_parity` 11/11 including Adreno 740 OpenCL `STQ-PAIR1`, `test_stq` 18/18 covering STQ-PAIR1 NEON/scalar, INT8/FP8/BF16, LRU expert cache, GDN recurrence, PLE hash, and prefix-rewind safety) pass on the AYN Thor Max.
 
-Roofline (`fenrir-bench` on Adreno 740): raw read `48.19 GB/s`, `Q4_0` GEMV `23.51 GB/s`, tiled `Q4_0` GEMM (`11008×4096×64`) **`196.9 GFLOP/s`** (`29.3 ms`, `cos=1.000000`).
+Roofline (`fenrir-bench` on AYN Thor Max): raw read `47.5 GB/s`, `Q4_0` GEMV `28.0 GB/s` (CPU) / `23.0 GB/s` (Adreno), tiled `Q4_0` GEMM **`197.5 GFLOP/s`** (Adreno, `cos=1.000000`), `STQ-PAIR1` GEMV (`512×2048` r40) `7.27 Gweights/s` (`0.144 ms`, `cos=1.000000`, NEON).
 ## Layout
 
 ```text
@@ -231,10 +256,11 @@ src/common   CPU topology, thread pool, fp16, logging, memory budget
 src/model    GGUF loader, quant formats, tokenizer, model description
 src/cpu      NEON sdot kernels and the CPU backend (the numerical reference)
 src/opencl   dlopen loader, context, repacking, OpenCL C kernels, GPU backend
+src/basalt   .basalt reader, STQ-PAIR1 kernels, expert cache, Qwen4-35B-A3B engine
 src/engine   Backend interface, sampler, chat templates, generation loop
 src/server   JSON, HTTP/SSE and the embedded chat UI
 tools        fenrir-run, fenrir-bench, fenrir-serve
-tests        GGUF/tokenizer/quant tests and FP64 parity tests
+tests        GGUF/tokenizer/quant tests, FP64 parity tests, STQ/expert-cache/engine tests
 ```
 
 See [docs/architecture.md](docs/architecture.md) for the design and [CONTRIBUTING.md](CONTRIBUTING.md)

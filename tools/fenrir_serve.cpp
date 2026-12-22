@@ -9,6 +9,7 @@
 #include <ctime>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <thread>
@@ -29,7 +30,7 @@ namespace {
 
 void usage() {
     std::fprintf(stderr,
-                 "usage: fenrir-serve -m model.gguf [options]\n\n"
+                 "usage: fenrir-serve -m model.gguf|model.basalt [options]\n\n"
                  "%s"
                  "  --host ADDR            listen address (default: 127.0.0.1)\n"
                  "  --port N               listen port (default: 8080)\n"
@@ -51,7 +52,9 @@ struct ServeOptions {
 std::string model_id_from_path(const std::string& path) {
     const size_t slash = path.find_last_of('/');
     std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
-    if (base.size() > 5 && base.compare(base.size() - 5, 5, ".gguf") == 0) base.resize(base.size() - 5);
+    for (const std::string_view ext : {std::string_view(".gguf"), std::string_view(".basalt")}) {
+        if (base.size() > ext.size() && base.compare(base.size() - ext.size(), ext.size(), ext) == 0) base.resize(base.size() - ext.size());
+    }
     return base;
 }
 
@@ -78,12 +81,13 @@ class ModelHost {
 public:
     explicit ModelHost(ServeOptions options) : options_(std::move(options)) {
         id_ = options_.alias.empty() ? model_id_from_path(options_.common.model) : options_.alias;
+        backend_ = tools::device_label(options_.common);
     }
 
     const std::string& id() const { return id_; }
     int n_ctx() const { return options_.common.n_ctx; }
     bool loaded() const { return loaded_.load(); }
-    const char* backend() const { return backend_name(options_.common.backend); }
+    const char* backend() const { return backend_; }
 
     // Runs fn(transformer, chat template) under the generation lock, loading
     // the model first when needed.
@@ -99,7 +103,7 @@ public:
             }
         } release{this};
         if (!transformer_) load_locked();
-        fn(*transformer_, *template_);
+        fn(*transformer_, transformer_->chat_template());
     }
 
     // Loads the model now instead of on the first chat request.
@@ -132,25 +136,24 @@ private:
         options.backend = options_.common.backend;
         options.backend_options = tools::backend_options(options_.common);
         transformer_ = Transformer::load(options);
-        template_ = std::make_unique<ChatTemplate>(ChatTemplate::detect(transformer_->model()));
         loaded_.store(true);
-        log::info("loaded %s in %.2f s on %s (chat template: %s)", transformer_->model().summary().c_str(),
-                  transformer_->load_seconds(), transformer_->backend().description().c_str(), template_->name());
+        log::info("loaded %s in %.2f s on %s (chat template: %s)", transformer_->summary().c_str(),
+                  transformer_->load_seconds(), transformer_->backend().description().c_str(),
+                  transformer_->chat_template().name());
     }
 
     void unload_locked(const char* reason) {
         if (!transformer_) return;
         transformer_.reset();
-        template_.reset();
         loaded_.store(false);
         log::info("unloaded model (%s)", reason);
     }
 
     ServeOptions options_;
     std::string id_;
+    const char* backend_ = "";
     std::mutex mutex_;
     std::unique_ptr<Transformer> transformer_;
-    std::unique_ptr<ChatTemplate> template_;
     std::atomic<bool> loaded_{false};
     std::atomic<bool> busy_{false};
     std::atomic<double> last_used_{0.0};
@@ -341,6 +344,11 @@ void handle_chat(const http::Request& req, http::Connection& conn, ModelHost& ho
             log::info("chat %s: prompt %d tokens (%d cached) at %.1f tok/s, generated %d tokens at %.2f tok/s, %s",
                       id.c_str(), st.n_prompt, st.n_cached, st.prefill_tps(), st.n_generated, st.decode_tps(),
                       st.finish_reason.c_str());
+            if (const std::optional<basalt::CacheStats> cs = tr.backend().expert_cache_stats()) {
+                log::info("chat %s: experts hit rate %.1f%% since load, %.0f MiB streamed, cache %u/%u blobs", id.c_str(),
+                          100.0 * cs->hit_rate(), static_cast<double>(cs->bytes_read) / (1024.0 * 1024.0), cs->slots_used,
+                          cs->slots_cap);
+            }
         });
     } catch (const std::exception& e) {
         log::error("chat %s: %s", id.c_str(), e.what());

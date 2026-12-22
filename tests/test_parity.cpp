@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "basalt/stq_kernels.hpp"
 #include "common/fp16.hpp"
 #include "common/thread_pool.hpp"
 #include "cpu/cpu_kernels.hpp"
@@ -524,6 +525,100 @@ TEST_CASE("opencl: prefill attention matches FP64 (query tiles, key blocks, caus
         }
         // The output is stored as fp16.
         expect(worst, 2e-3, 0.99999, "prefill attention pos0 " + std::to_string(pos0) + " T " + std::to_string(n));
+    }
+}
+
+namespace {
+
+// FP64 normalized Walsh-Hadamard transform of every block of 128 values.
+std::vector<double> fwht128_f64(std::vector<double> v) {
+    for (size_t b = 0; b < v.size(); b += 128) {
+        for (size_t len = 1; len < 128; len <<= 1) {
+            for (size_t i = b; i < b + 128; i += len << 1) {
+                for (size_t j = i; j < i + len; ++j) {
+                    const double a = v[j], c = v[j + len];
+                    v[j] = a + c;
+                    v[j + len] = a - c;
+                }
+            }
+        }
+        for (size_t i = b; i < b + 128; ++i) v[i] /= std::sqrt(128.0);
+    }
+    return v;
+}
+
+}  // namespace
+
+TEST_CASE("opencl: STQ-PAIR1 Hadamard prep, tile GEMV and finish match FP64 at the pack rates") {
+    const auto ctx = try_opencl();
+    if (!ctx) return;
+    ctx->build(kKernelSource, opencl_build_options(ctx->info(), 64));
+    cl::Kernel had = ctx->kernel("stq_fwht128_f32");
+    cl::Kernel gemv = ctx->kernel("gemv_stq_pair1_f32");
+    if (had.max_work_group() < 128 || gemv.max_work_group() < 128) {
+        std::printf("    skipped: the device runs fewer than 128 work-items per group\n");
+        return;
+    }
+    std::mt19937 rng(21);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::uniform_real_distribution<float> mag(0.5f, 1.5f);
+    std::bernoulli_distribution neg(0.5);
+    const auto scales = [&](int n) {
+        std::vector<uint16_t> v(static_cast<size_t>(n));
+        for (uint16_t& h : v) h = fp32_to_fp16(neg(rng) ? -mag(rng) : mag(rng));
+        return v;
+    };
+    for (const int rate : {24, 40, 42, 50, 52, 60, 62, 64}) {
+        for (const auto& [n_in, n_out] : {std::pair<int, int>{2048, 512}, std::pair<int, int>{512, 2048}}) {
+            std::vector<uint8_t> w(static_cast<size_t>(basalt::stq_matrix_bytes(rate, static_cast<uint64_t>(n_in),
+                                                                                static_cast<uint64_t>(n_out))));
+            for (uint8_t& b : w) b = static_cast<uint8_t>(byte(rng));
+            const std::vector<float> x = random_vector(static_cast<size_t>(n_in), rng);
+            const std::vector<uint16_t> suh = scales(n_in), svh = scales(n_out);
+
+            // FP64 reference of y = H(inner * H(x * suh)) * svh with the exact fp16 weights.
+            std::vector<double> xs(static_cast<size_t>(n_in));
+            for (size_t i = 0; i < xs.size(); ++i) xs[i] = static_cast<double>(x[i]) * fp16_to_fp32(suh[i]);
+            const std::vector<double> prep = fwht128_f64(xs);
+            std::vector<float> inner(static_cast<size_t>(n_in) * static_cast<size_t>(n_out));
+            basalt::stq_dequant(w.data(), n_in, n_out, rate, inner.data());
+            std::vector<double> y_inner(static_cast<size_t>(n_out));
+            for (int r = 0; r < n_out; ++r) {
+                double acc = 0.0;
+                for (int k = 0; k < n_in; ++k) acc += static_cast<double>(inner[static_cast<size_t>(r) * n_in + k]) * prep[static_cast<size_t>(k)];
+                y_inner[static_cast<size_t>(r)] = acc;
+            }
+            std::vector<double> y = fwht128_f64(y_inner);
+            for (size_t i = 0; i < y.size(); ++i) y[i] *= fp16_to_fp32(svh[i]);
+
+            cl::Buffer bw = ctx->buffer(w.size()), bx = ctx->buffer(x.size() * 4), bp = ctx->buffer(x.size() * 4);
+            cl::Buffer bsuh = ctx->buffer(suh.size() * 2), bsvh = ctx->buffer(svh.size() * 2);
+            cl::Buffer by = ctx->buffer(static_cast<size_t>(n_out) * 4);
+            ctx->write(bw, w.data(), w.size());
+            ctx->write(bx, x.data(), x.size() * 4);
+            ctx->write(bsuh, suh.data(), suh.size() * 2);
+            ctx->write(bsvh, svh.data(), svh.size() * 2);
+            const size_t local = 128;
+            size_t global = static_cast<size_t>(n_in);
+            ctx->args(had, bx, bsuh, bp, n_in, 1);
+            ctx->launch(had, 1, &global, &local);
+            global = static_cast<size_t>(n_out / 16) * 128;
+            ctx->args(gemv, bw, bp, by, n_in, rate);
+            ctx->launch(gemv, 1, &global, &local);
+            std::vector<float> got_prep(static_cast<size_t>(n_in)), got_inner(static_cast<size_t>(n_out));
+            ctx->read(bp, got_prep.data(), got_prep.size() * 4);
+            ctx->read(by, got_inner.data(), got_inner.size() * 4);
+            global = static_cast<size_t>(n_out);
+            ctx->args(had, by, bsvh, by, n_out, 0);
+            ctx->launch(had, 1, &global, &local);
+            std::vector<float> got(static_cast<size_t>(n_out));
+            ctx->read(by, got.data(), got.size() * 4);
+
+            const std::string tag = "rate " + std::to_string(rate) + " " + std::to_string(n_out) + "x" + std::to_string(n_in);
+            expect(compare(got_prep.data(), prep.data(), prep.size()), 1e-5, 0.9999999, tag + " prep");
+            expect(compare(got_inner.data(), y_inner.data(), y_inner.size()), 1e-4, 0.999999, tag + " inner");
+            expect(compare(got.data(), y.data(), y.size()), 1e-4, 0.999999, tag + " out");
+        }
     }
 }
 

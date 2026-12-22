@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 
+#include "basalt/basalt_file.hpp"
 #include "engine/backend.hpp"
 
 namespace fenrir::tools {
@@ -16,15 +17,19 @@ struct CommonArgs {
     int n_ctx = kDefaultContext;  // 0 = the trained context, capped at kDefaultContext
     int threads = 0;    // 0 = one per performance core
     int batch = 256;    // prompt tokens per forward pass
+    int expert_cache_mb = 0;  // .basalt routed-expert cache; 0 = sized from free memory
     bool verbose = false;
 };
 
 inline const char* kCommonUsage =
     "  -m, --model PATH       GGUF model file (llama / qwen2; Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q6_K, F16, F32)\n"
+    "                         or .basalt pack (Qwen4 MoE, STQ-PAIR1 experts streamed from storage; CPU)\n"
     "  --backend NAME         opencl | cpu (default: opencl on Android, cpu elsewhere)\n"
     "  -c, --ctx N            KV cache context length (default: 4096; 0 = trained length, at most 4096)\n"
     "  -t, --threads N        CPU threads (default: one per performance core)\n"
-    "  -b, --batch N          prompt tokens per forward pass (default: 256)\n"
+    "  -b, --batch N          prompt tokens per forward pass (default: 256; .basalt: at most 64)\n"
+    "  --expert-cache-mb N    .basalt: routed-expert LRU cache in MiB (default: free memory minus 1.5 GiB\n"
+    "                         after the resident weights)\n"
     "  -v, --verbose          verbose logging\n";
 
 inline std::string next_value(int argc, char** argv, int& i) {
@@ -62,6 +67,9 @@ inline bool parse_common(int argc, char** argv, int& i, CommonArgs& a) {
         a.threads = to_int(next_value(argc, argv, i), "--threads");
     } else if (arg == "-b" || arg == "--batch") {
         a.batch = to_int(next_value(argc, argv, i), "--batch");
+    } else if (arg == "--expert-cache-mb") {
+        a.expert_cache_mb = to_int(next_value(argc, argv, i), "--expert-cache-mb");
+        if (a.expert_cache_mb < 0) throw std::invalid_argument("--expert-cache-mb must be >= 0");
     } else if (arg == "-v" || arg == "--verbose") {
         a.verbose = true;
     } else {
@@ -70,11 +78,18 @@ inline bool parse_common(int argc, char** argv, int& i, CommonArgs& a) {
     return true;
 }
 
+// The device a model runs on, for messages before it loads: .basalt packs
+// always run on the CPU engine.
+inline const char* device_label(const CommonArgs& a) {
+    return basalt::is_basalt_file(a.model) ? "cpu (.basalt)" : backend_name(a.backend);
+}
+
 inline BackendOptions backend_options(const CommonArgs& a) {
     BackendOptions o;
     o.n_ctx = a.n_ctx;
     o.n_threads = a.threads;
     o.max_batch = a.batch;
+    o.expert_cache_bytes = static_cast<uint64_t>(a.expert_cache_mb) << 20;
     return o;
 }
 
