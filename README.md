@@ -217,13 +217,13 @@ it after `--sleep-idle-seconds`, so the memory goes back to the game when the ag
 | Model (Q4_0) | Backend | Prefill | Decode | Effective BW | Parity / Perplexity |
 | --- | --- | ---: | ---: | ---: | --- |
 | `SmolLM2-135M-Instruct` | **ARM64 NEON `sdot`** (`-t 4`) | **367.25 tok/s** (`pp256`) | **236.14 tok/s** (`tg128`) | `21.24 GB/s` | PPL `8.7661` (CPU) vs `llama.cpp` `8.7667` |
-| `SmolLM2-135M-Instruct` | **Adreno 740 OpenCL** | `77.32 tok/s` (`pp256`) | `65.32 tok/s` (`tg128`) | `6.24 GB/s` | PPL **`8.7652`** vs `llama.cpp` `8.7918`; parity PASS (`78/80`, worst cos `0.9951`) |
-| `Llama-3.2-3B-Instruct` | **ARM64 NEON `sdot`** (`-t 4`) | **19.34 tok/s** (`pp64`) | **12.68 tok/s** (`tg32`) | `24.27 GB/s` | Reference backend |
-| `Llama-3.2-3B-Instruct` | **Adreno 740 OpenCL** | `2.21 tok/s` (`pp64`) | `12.59 tok/s` (`tg32`) | `24.84 GB/s` | Parity PASS (**`80/81`** agree, worst cos **`0.9993`**, `0` non-tie mismatches) |
+| `SmolLM2-135M-Instruct` | **Adreno 740 OpenCL** | **565–604 tok/s** (42-tok chat) | `65.32 tok/s` (`tg128`) | `6.24 GB/s` | PPL **`8.7652`** vs `llama.cpp` `8.7918`; parity PASS (`78/80`, worst cos `0.9951`) |
+| `Llama-3.2-3B-Instruct` | **ARM64 NEON `sdot`** (`-t 4`) | `19.34 tok/s` (`pp64`) | **12.68 tok/s** (`tg32`) | `24.27 GB/s` | Reference backend |
+| `Llama-3.2-3B-Instruct` | **Adreno 740 OpenCL** | **33.02 tok/s** (`pp256`) / `32.74` (`pp64`) | `12.48 tok/s` (`tg64`) | `24.62 GB/s` | Parity PASS (**`81/81`**, `100.0%`, worst cos **`0.9994`**, `0` mismatches) |
 
-All 20 on-device unit & FP64 kernel parity tests (`test_gguf_tokenizer` 12/12, `test_parity` 8/8 across `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q6_K`, `F16`, `F32`) pass on Adreno 740, and the fail-closed memory guard cleanly refuses `--ctx 131072` on `Llama-3.2-3B-Instruct` with a suggested `--ctx` instead of OOMing.
+All 22 on-device unit & FP64 kernel parity tests (`test_gguf_tokenizer` 12/12, `test_parity` 10/10 across `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q6_K`, `F16`, `F32`, tiled GEMM, and query-tiled prefill attention) pass on Adreno 740, and the fail-closed `/proc/meminfo` memory guard cleanly refuses `--ctx 131072` on `Llama-3.2-3B-Instruct` with a suggested `--ctx`.
 
-*Note:* On `Llama-3.2-3B-Instruct`, the Adreno OpenCL prefill GEMM (`pp64`) is currently unoptimized (`2.21 tok/s`) compared to the ARM64 NEON `sdot` backend (`19.34 tok/s`); use `--backend cpu` (ARM64 NEON) for fastest prompt processing until tiled/local-memory OpenCL GEMM is added.
+Roofline (`fenrir-bench` on Adreno 740): raw read `48.19 GB/s`, `Q4_0` GEMV `23.51 GB/s`, tiled `Q4_0` GEMM (`11008×4096×64`) **`196.9 GFLOP/s`** (`29.3 ms`, `cos=1.000000`).
 ## Layout
 
 ```text
