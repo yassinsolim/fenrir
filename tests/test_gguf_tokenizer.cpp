@@ -450,6 +450,17 @@ TEST_CASE("memory: budget parses /proc/meminfo and refuses oversized KV caches")
         refused = std::string(e.what()).find("--ctx") != std::string::npos;
     }
     CHECK(refused);
+
+    // Unavailable memory reading must fail closed when required (Linux/Android)
+    // and only skip when explicitly exempted (macOS).
+    bool refused_unknown = false;
+    try {
+        check_memory_budget(plan, std::nullopt, true);
+    } catch (const std::runtime_error& e) {
+        refused_unknown = std::string(e.what()).find("/proc/meminfo") != std::string::npos;
+    }
+    CHECK(refused_unknown);
+    check_memory_budget(plan, std::nullopt, false);
 }
 
 // llama.cpp's tokenizer vectors (models/ggml-vocab-*.gguf with .inp/.out), run when

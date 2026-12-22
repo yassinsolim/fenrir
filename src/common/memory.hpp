@@ -33,8 +33,13 @@ std::optional<uint64_t> available_memory_bytes();
 // needs more than `available` minus kMemoryHeadroom.
 void check_memory_plan(const MemoryPlan& plan, uint64_t available);
 
-// check_memory_plan() against available_memory_bytes(), when the system
-// reports it.
+// Checks `plan` against an optional memory reading. When `require_available` is
+// true (Linux/Android), a missing reading fails closed instead of allowing the
+// allocation.
+void check_memory_budget(const MemoryPlan& plan, std::optional<uint64_t> available, bool require_available);
+
+// Runs check_memory_budget() against available_memory_bytes() (fail-closed on
+// Linux/Android; deliberately skipped on macOS hosts).
 void check_system_memory(const MemoryPlan& plan);
 
 }  // namespace fenrir

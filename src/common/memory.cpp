@@ -61,12 +61,28 @@ void check_memory_plan(const MemoryPlan& plan, uint64_t available) {
     throw std::runtime_error(msg);
 }
 
-void check_system_memory(const MemoryPlan& plan) {
-    const std::optional<uint64_t> available = available_memory_bytes();
-    if (!available) return;
+void check_memory_budget(const MemoryPlan& plan, std::optional<uint64_t> available, bool require_available) {
+    if (!available) {
+        if (require_available) {
+            throw std::runtime_error(std::string(plan.backend) +
+                                     " backend cannot determine available memory from /proc/meminfo; refusing to "
+                                     "allocate " +
+                                     mib(plan.total()));
+        }
+        return;
+    }
     log::debug("%s backend plans %llu MiB with %llu MiB available", plan.backend,
                static_cast<unsigned long long>(plan.total() >> 20), static_cast<unsigned long long>(*available >> 20));
     check_memory_plan(plan, *available);
+}
+
+void check_system_memory(const MemoryPlan& plan) {
+#if defined(__linux__)  // Linux and Android: fail closed if /proc/meminfo cannot be read or parsed
+    check_memory_budget(plan, available_memory_bytes(), /*require_available=*/true);
+#else
+    // macOS hosts intentionally skip the /proc/meminfo budget check.
+    check_memory_budget(plan, available_memory_bytes(), /*require_available=*/false);
+#endif
 }
 
 }  // namespace fenrir
