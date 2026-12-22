@@ -16,6 +16,11 @@
 #include "opencl/repack.hpp"
 
 namespace fenrir {
+namespace {
+
+size_t div_up(size_t a, size_t b) { return (a + b - 1) / b; }
+
+}  // namespace
 
 std::string opencl_build_options(const cl::DeviceInfo& device, int head_dim) {
     std::string options = device.c_major >= 2 ? "-cl-std=CL2.0" : "-cl-std=CL1.2";
@@ -34,10 +39,20 @@ int gemv_split(int64_t rows, int64_t nb, size_t local_size) {
     return split;
 }
 
+GemmLaunch gemm_launch(int64_t rows_pad, int n_tokens, size_t local_size, unsigned compute_units) {
+    const size_t slots = std::min(kGemmSlots, local_size);
+    const size_t rows = local_size / slots;
+    const size_t row_groups = static_cast<size_t>(rows_pad) / rows;
+    const auto t = static_cast<size_t>(n_tokens);
+    size_t tiles = div_up(t, slots * kGemmTokensPerItem);
+    const size_t target = kGemmGroupsPerCu * std::max(1u, compute_units);
+    if (row_groups * tiles < target) tiles = std::max(tiles, std::min(div_up(target, row_groups), div_up(t, kGemmMinTile)));
+    tiles = div_up(t, div_up(t, tiles));  // equal tiles, none of them empty
+    return {{static_cast<size_t>(rows_pad), tiles * slots}, {rows, slots}};
+}
+
 namespace {
 
-constexpr int kGemmTokens = 8;           // GEMM_TQ in the kernel source
-constexpr size_t kAttentionLocal = 64;   // ATT_WG in the kernel source
 constexpr size_t kReduceLocalMax = 256;  // NORM_WG_MAX / ARGMAX_WG_MAX in the kernel source
 constexpr int kOutputRows = 16;          // tokens per logits read-back in forward_all()
 constexpr int kFlushLayers = 4;          // submit queued work to the GPU every N layers
@@ -48,8 +63,6 @@ size_t pow2_floor(size_t v) {
     while (p * 2 <= v) p *= 2;
     return p;
 }
-
-size_t div_up(size_t a, size_t b) { return (a + b - 1) / b; }
 
 struct GpuShard {
     int64_t row0 = 0;
@@ -171,7 +184,8 @@ private:
 
     cl::Kernel k_gemv_[4], k_gemm_[4], k_embed_[4];  // indexed by GpuFormat
     cl::Kernel k_rmsnorm_, k_rope_, k_kv_update_, k_attn_prefill_, k_swiglu_;
-    size_t matmul_local_ = kMatmulLocalSize;
+    size_t matmul_local_ = kMatmulLocalSize;  // decode GEMV work-group
+    size_t gemm_local_ = kMatmulLocalSize;    // prefill GEMM work-group
     size_t norm_local_ = kReduceLocalMax;
     size_t argmax_local_ = kReduceLocalMax;
     int output_rows_ = 1;
@@ -209,8 +223,8 @@ OpenClBackend::OpenClBackend(const Model& model, const BackendOptions& options)
         k_gemv_[format_index(f)] = ctx_->kernel(gemv_kernel_name(f));
         k_gemm_[format_index(f)] = ctx_->kernel(gemm_kernel_name(f));
         k_embed_[format_index(f)] = ctx_->kernel(embed_kernel_name(f));
-        matmul_local_ = std::min({matmul_local_, pow2_floor(k_gemv_[format_index(f)].max_work_group()),
-                                  pow2_floor(k_gemm_[format_index(f)].max_work_group())});
+        matmul_local_ = std::min(matmul_local_, pow2_floor(k_gemv_[format_index(f)].max_work_group()));
+        gemm_local_ = std::min(gemm_local_, pow2_floor(k_gemm_[format_index(f)].max_work_group()));
     }
     k_rmsnorm_ = ctx_->kernel("rmsnorm_f32");
     k_rope_ = ctx_->kernel("rope_f32");
@@ -281,10 +295,10 @@ OpenClBackend::OpenClBackend(const Model& model, const BackendOptions& options)
     ctx_->finish();
 
     log::info("opencl: %.1f MiB on device (weights %.1f MiB/token, KV cache %.1f MiB), %zu kernels per token, "
-              "matmul work-group %zu",
+              "work-groups: GEMV %zu, GEMM %zu",
               static_cast<double>(ctx_->allocated_bytes()) / kMiB, static_cast<double>(decode_bytes_) / kMiB,
               2.0 * c_.n_layer * n_ctx_ * c_.kv_dim() * 2 / kMiB, decode_layers_.size() + decode_output_.size() + 1,
-              matmul_local_);
+              matmul_local_, gemm_local_);
 }
 
 void OpenClBackend::plan_memory(const BackendOptions& options) const {
@@ -426,15 +440,15 @@ void OpenClBackend::bind_matmul(const cl::Kernel& k, const GpuMatrix& w, const G
 
 void OpenClBackend::matmul_geometry(const GpuMatrix& w, const GpuShard& s, int n_tokens, size_t* global,
                                     size_t* local) const {
-    global[0] = static_cast<size_t>(s.rows_pad);
     if (n_tokens == 1) {  // split-K GEMV: (rows, slices) work-groups
+        global[0] = static_cast<size_t>(s.rows_pad);
         global[1] = static_cast<size_t>(w.split);
         local[0] = matmul_local_ / static_cast<size_t>(w.split);
         local[1] = static_cast<size_t>(w.split);
-    } else {  // GEMM: one row x GEMM_TQ tokens per work-item
-        global[1] = div_up(static_cast<size_t>(n_tokens), kGemmTokens);
-        local[0] = matmul_local_;
-        local[1] = 1;
+    } else {  // tiled GEMM: (rows, token slots) work-groups, one token tile each
+        const GemmLaunch g = gemm_launch(s.rows_pad, n_tokens, gemm_local_, ctx_->info().compute_units);
+        std::copy(g.global, g.global + 2, global);
+        std::copy(g.local, g.local + 2, local);
     }
 }
 
@@ -617,8 +631,9 @@ void OpenClBackend::run_batch(const int32_t* tokens, int n, int pos) {
         const size_t kv_global[2] = {static_cast<size_t>(kv_dim), static_cast<size_t>(n)};
         ctx_->launch(k_kv_update_, 2, kv_global, nullptr);
 
-        ctx_->args(k_attn_prefill_, q_, l.k_cache, l.v_cache, att_, c_.n_head, group, kv_dim, pos, scale);
-        const size_t att_global[2] = {static_cast<size_t>(c_.n_head) * kAttentionLocal, static_cast<size_t>(n)};
+        ctx_->args(k_attn_prefill_, q_, l.k_cache, l.v_cache, att_, c_.n_head, group, kv_dim, pos, scale, n);
+        const size_t att_global[2] = {static_cast<size_t>(c_.n_head) * kAttentionLocal,
+                                      div_up(static_cast<size_t>(n), kAttentionTile)};
         const size_t att_local[2] = {kAttentionLocal, 1};
         ctx_->launch(k_attn_prefill_, 2, att_global, att_local);
 

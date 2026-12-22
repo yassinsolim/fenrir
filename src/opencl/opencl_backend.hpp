@@ -34,4 +34,26 @@ inline constexpr size_t kGemvMinRows = 8;         // rows per work-group, keeps 
 // small ones so they still occupy the whole GPU.
 int gemv_split(int64_t rows, int64_t nb, size_t local_size);
 
+// Prefill GEMM ("Prefill GEMM tiling" in kernels_cl.hpp): work-groups of
+// (local_size / kGemmSlots rows) x (kGemmSlots token slots), each owning one
+// tile of at most kGemmSlots * kGemmTokensPerItem tokens.
+inline constexpr size_t kGemmSlots = 4;
+inline constexpr size_t kGemmTokensPerItem = 4;   // GEMM_TPL in the kernel source
+inline constexpr size_t kGemmMinTile = 4;         // shortest tile used to spread a small matrix
+inline constexpr size_t kGemmGroupsPerCu = 16;    // work-groups per compute unit a launch aims for
+
+struct GemmLaunch {
+    size_t global[2];
+    size_t local[2];
+};
+
+// Geometry for n_tokens (> 1) tokens of a matrix with rows_pad rows: tiles as
+// long as the work-group can hold, shortened (down to kGemmMinTile tokens)
+// while fewer than kGemmGroupsPerCu work-groups per compute unit would run.
+GemmLaunch gemm_launch(int64_t rows_pad, int n_tokens, size_t local_size, unsigned compute_units);
+
+// Attention work-groups (ATT_WG) and query tokens per prefill work-group (ATT_QT).
+inline constexpr size_t kAttentionLocal = 64;
+inline constexpr size_t kAttentionTile = 8;
+
 }  // namespace fenrir

@@ -39,6 +39,7 @@ add_library(fenrir_core STATIC
     src/engine/transformer.cpp
     src/server/http.cpp
     src/server/json.cpp
+    src/server/web_ui.cpp
 )
 target_include_directories(fenrir_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(fenrir_core PUBLIC Threads::Threads ${CMAKE_DL_LIBS})

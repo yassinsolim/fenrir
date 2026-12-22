@@ -15,20 +15,24 @@ inline constexpr const char* kKernelSource = R"CLC(
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
 typedef half real;
 typedef half4 real4;
+typedef half8 real8;
 #define LOAD_X4(i, p) vload4((i), (p))
+#define LOAD_X8(i, p) vload8((i), (p))
 #else
 typedef float real;
 typedef float4 real4;
+typedef float8 real8;
 #define LOAD_X4(i, p) vload_half4((i), (p))
+#define LOAD_X8(i, p) vload_half8((i), (p))
 #endif
 
-#define GEMM_TQ 8
 #define MATMUL_WG_MAX 128
 #define NORM_WG_MAX 256
 #define ARGMAX_WG_MAX 256
 #define ATT_WG 64
 #define ATT_CHUNK 256
 #define ATT_NACC ((HEAD_DIM + ATT_WG - 1) / ATT_WG)
+#define ATT_QT 8
 
 inline float hsum4(const real4 a) {
     const float4 f = convert_float4(a);
@@ -63,6 +67,52 @@ inline void store_out(__global float* y, const size_t i, __global const float* b
                       const int accumulate) {
     if (bias) v += bias[bias_i];
     y[i] = accumulate ? y[i] + v : v;
+}
+
+// ---------------------------------------------------------------------------
+// Prefill GEMM tiling, shared by every weight format.
+//
+// A work-group of (R rows) x (TS token slots) work-items owns R consecutive
+// output rows and one tile of tokens; the tiles are ceil(T / get_num_groups(1))
+// tokens long, at most GEMM_TT. Work-item (r, ts) accumulates tile tokens
+// ts, ts + TS, ts + 2 TS, ... of row r in registers, so TS * GEMM_TPL must
+// cover the tile.
+//
+// The tile's activations are staged GEMM_KC columns at a time in local memory
+// with coalesced 16-byte loads and then read by every work-item as broadcasts:
+// a weight block is fetched once per tile and an activation once per
+// work-group, instead of once per work-item from global memory.
+// ---------------------------------------------------------------------------
+
+#define GEMM_TPL 4   // tokens per work-item (keeps register footprint small on Adreno)
+#define GEMM_TT 16   // tokens per work-group tile (kGemmSlots=4 * GEMM_TPL=4)
+#define GEMM_KC 64   // activation columns staged per step (2 blocks, 2 KiB local mem)
+
+// This work-group's tile as (first token, length); the length is <= 0 past the
+// last token, which is the same for the whole work-group.
+inline int2 gemm_tile(const int T) {
+    const int tiles = get_num_groups(1);
+    const int tile = (T + tiles - 1) / tiles;
+    const int t0 = (int)get_group_id(1) * tile;
+    return (int2)(t0, min(tile, T - t0));
+}
+
+// Stages x[t0 + t][k0 .. k0 + 32 nbc) for t < nt into xs[t][0 .. 32 nbc) (row
+// stride GEMM_KC) once the previous step's activations are no longer read.
+// The halves are moved as raw 16-byte vectors.
+inline void gemm_stage(__global const half* x, __local half* xs, const int K, const int t0, const int nt,
+                       const int k0, const int nbc) {
+    const int lid = get_local_id(1) * get_local_size(0) + get_local_id(0);
+    const int lsz = get_local_size(0) * get_local_size(1);
+    __global const uint4* src = (__global const uint4*)(x + (size_t)t0 * K + k0);
+    __local uint4* dst = (__local uint4*)xs;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int i = lid; i < nt * (GEMM_KC / 8); i += lsz) {
+        const int t = i / (GEMM_KC / 8);
+        const int v = i % (GEMM_KC / 8);
+        if (v < nbc * 4) dst[i] = src[(size_t)t * (K / 8) + v];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
 }
 
 // ---------------------------------------------------------------------------
@@ -101,37 +151,50 @@ __kernel void gemv_q4_0_u4_f16(__global const uint4* qs, __global const half* d,
     if (get_local_id(1) == 0 && r < M) store_out(y, row0 + r, bias, row0 + r, sum, accumulate);
 }
 
-// Prefill: each work-item computes one row for GEMM_TQ tokens, so every
-// weight block is fetched once per GEMM_TQ tokens.
+// Prefill: see "Prefill GEMM tiling"; global (M_pad, tiles * TS), local (R, TS).
 __kernel void gemm_q4_0_u4_f16(__global const uint4* qs, __global const half* d, __global const half* x,
                                __global float* y, __global const float* bias,
                                const int M, const int M_pad, const int nb, const int row0,
                                const int T, const int ldy, const int accumulate) {
+    __local uint4 xs_raw[GEMM_TT * GEMM_KC / 8];
+    __local half* xs = (__local half*)xs_raw;
+    const int2 tile = gemm_tile(T);
+    const int t0 = tile.x, nt = tile.y;
+    if (nt <= 0) return;
     const int r = get_global_id(0);
-    const int t0 = get_global_id(1) * GEMM_TQ;
-    if (r >= M) return;
-    const int K = nb * 32;
-    const int nt = min(GEMM_TQ, T - t0);
-    float acc[GEMM_TQ];
-    for (int t = 0; t < GEMM_TQ; ++t) acc[t] = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        const size_t i = (size_t)b * M_pad + r;
-        const uint4 w = qs[i];
-        const float s = vload_half(i, d);
-        const real4 w0 = q4_lo(w.x), w1 = q4_lo(w.y), w2 = q4_lo(w.z), w3 = q4_lo(w.w);
-        const real4 w4 = q4_hi(w.x), w5 = q4_hi(w.y), w6 = q4_hi(w.z), w7 = q4_hi(w.w);
-        __global const half* xb = x + (size_t)t0 * K + b * 32;
-        for (int t = 0; t < GEMM_TQ; ++t) {
-            if (t < nt) {
-                __global const half* xt = xb + (size_t)t * K;
-                const real4 a = w0 * LOAD_X4(0, xt) + w1 * LOAD_X4(1, xt) + w2 * LOAD_X4(2, xt) + w3 * LOAD_X4(3, xt) +
-                                w4 * LOAD_X4(4, xt) + w5 * LOAD_X4(5, xt) + w6 * LOAD_X4(6, xt) + w7 * LOAD_X4(7, xt);
-                acc[t] += s * hsum4(a);
+    const int ts = get_local_id(1);
+    const int TS = get_local_size(1);
+    float acc[GEMM_TPL];
+#pragma unroll
+    for (int j = 0; j < GEMM_TPL; ++j) acc[j] = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += GEMM_KC / 32) {
+        const int nbc = min(GEMM_KC / 32, nb - b0);
+        gemm_stage(x, xs, nb * 32, t0, nt, b0 * 32, nbc);
+        for (int bb = 0; bb < nbc; ++bb) {
+            const size_t i = (size_t)(b0 + bb) * M_pad + r;
+            const uint4 w = qs[i];
+            const float s = vload_half(i, d);
+            const real8 w0 = (real8)(q4_lo(w.x), q4_lo(w.y));  // elements 0-7
+            const real8 w1 = (real8)(q4_lo(w.z), q4_lo(w.w));  // 8-15
+            const real8 w2 = (real8)(q4_hi(w.x), q4_hi(w.y));  // 16-23
+            const real8 w3 = (real8)(q4_hi(w.z), q4_hi(w.w));  // 24-31
+            __local const half* xb = xs + bb * 32;
+#pragma unroll
+            for (int j = 0; j < GEMM_TPL; ++j) {
+                if (ts + j * TS < nt) {
+                    __local const half* xt = xb + (ts + j * TS) * GEMM_KC;
+                    const real8 a = w0 * LOAD_X8(0, xt) + w1 * LOAD_X8(1, xt) + w2 * LOAD_X8(2, xt) + w3 * LOAD_X8(3, xt);
+                    acc[j] += s * hsum4(a.lo + a.hi);
+                }
             }
         }
     }
-    for (int t = 0; t < GEMM_TQ; ++t) {
-        if (t < nt) store_out(y, (size_t)(t0 + t) * ldy + row0 + r, bias, row0 + r, acc[t], accumulate);
+    if (r < M) {
+#pragma unroll
+        for (int j = 0; j < GEMM_TPL; ++j) {
+            const int t = ts + j * TS;
+            if (t < nt) store_out(y, (size_t)(t0 + t) * ldy + row0 + r, bias, row0 + r, acc[j], accumulate);
+        }
     }
 }
 
@@ -172,37 +235,48 @@ __kernel void gemm_q8a(__global const uint4* qs, __global const half* d, __globa
                        __global const half* x, __global float* y, __global const float* bias,
                        const int M, const int M_pad, const int nb, const int row0, const int has_min,
                        const int T, const int ldy, const int accumulate) {
+    __local uint4 xs_raw[GEMM_TT * GEMM_KC / 8];
+    __local half* xs = (__local half*)xs_raw;
+    const int2 tile = gemm_tile(T);
+    const int t0 = tile.x, nt = tile.y;
+    if (nt <= 0) return;
     const int r = get_global_id(0);
-    const int t0 = get_global_id(1) * GEMM_TQ;
-    if (r >= M) return;
-    const int K = nb * 32;
-    const int nt = min(GEMM_TQ, T - t0);
-    float acc[GEMM_TQ];
-    for (int t = 0; t < GEMM_TQ; ++t) acc[t] = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        const size_t i = (size_t)b * M_pad + r;
-        const uint4 wa = qs[(size_t)(2 * b) * M_pad + r];
-        const uint4 wb = qs[(size_t)(2 * b + 1) * M_pad + r];
-        const float4 w0 = convert_float4(as_char4(wa.x)), w1 = convert_float4(as_char4(wa.y));
-        const float4 w2 = convert_float4(as_char4(wa.z)), w3 = convert_float4(as_char4(wa.w));
-        const float4 w4 = convert_float4(as_char4(wb.x)), w5 = convert_float4(as_char4(wb.y));
-        const float4 w6 = convert_float4(as_char4(wb.z)), w7 = convert_float4(as_char4(wb.w));
-        const float s = vload_half(i, d);
-        const float mn = has_min ? vload_half(i, m) : 0.0f;
-        __global const half* xb = x + (size_t)t0 * K + b * 32;
-        for (int t = 0; t < GEMM_TQ; ++t) {
-            if (t < nt) {
-                __global const half* xt = xb + (size_t)t * K;
-                const float q = dot(w0, vload_half4(0, xt)) + dot(w1, vload_half4(1, xt)) + dot(w2, vload_half4(2, xt)) +
-                                dot(w3, vload_half4(3, xt)) + dot(w4, vload_half4(4, xt)) + dot(w5, vload_half4(5, xt)) +
-                                dot(w6, vload_half4(6, xt)) + dot(w7, vload_half4(7, xt));
-                acc[t] += s * q;
-                if (has_min) acc[t] += mn * sum32(xt);
+    const int ts = get_local_id(1);
+    const int TS = get_local_size(1);
+    float acc[GEMM_TPL];
+#pragma unroll
+    for (int j = 0; j < GEMM_TPL; ++j) acc[j] = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += GEMM_KC / 32) {
+        const int nbc = min(GEMM_KC / 32, nb - b0);
+        gemm_stage(x, xs, nb * 32, t0, nt, b0 * 32, nbc);
+        for (int bb = 0; bb < nbc; ++bb) {
+            const int b = b0 + bb;
+            const size_t i = (size_t)b * M_pad + r;
+            const uint4 wa = qs[(size_t)(2 * b) * M_pad + r];
+            const uint4 wb = qs[(size_t)(2 * b + 1) * M_pad + r];
+            const float8 w0 = convert_float8(as_char8(wa.lo)), w1 = convert_float8(as_char8(wa.hi));
+            const float8 w2 = convert_float8(as_char8(wb.lo)), w3 = convert_float8(as_char8(wb.hi));
+            const float s = vload_half(i, d);
+            const float mn = has_min ? vload_half(i, m) : 0.0f;
+            __local const half* xb = xs + bb * 32;
+#pragma unroll
+            for (int j = 0; j < GEMM_TPL; ++j) {
+                if (ts + j * TS < nt) {
+                    __local const half* xt = xb + (ts + j * TS) * GEMM_KC;
+                    const float8 x0 = vload_half8(0, xt), x1 = vload_half8(1, xt);
+                    const float8 x2 = vload_half8(2, xt), x3 = vload_half8(3, xt);
+                    acc[j] += s * hsum8(w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3);
+                    if (has_min) acc[j] += mn * hsum8(x0 + x1 + x2 + x3);
+                }
             }
         }
     }
-    for (int t = 0; t < GEMM_TQ; ++t) {
-        if (t < nt) store_out(y, (size_t)(t0 + t) * ldy + row0 + r, bias, row0 + r, acc[t], accumulate);
+    if (r < M) {
+#pragma unroll
+        for (int j = 0; j < GEMM_TPL; ++j) {
+            const int t = ts + j * TS;
+            if (t < nt) store_out(y, (size_t)(t0 + t) * ldy + row0 + r, bias, row0 + r, acc[j], accumulate);
+        }
     }
 }
 
@@ -249,34 +323,46 @@ __kernel void gemm_q6(__global const uint4* qs, __global const uint2* hi, __glob
                       __global const half* d, __global const half* x, __global float* y, __global const float* bias,
                       const int M, const int M_pad, const int nb, const int row0, const int T, const int ldy,
                       const int accumulate) {
+    __local uint4 xs_raw[GEMM_TT * GEMM_KC / 8];
+    __local half* xs = (__local half*)xs_raw;
+    const int2 tile = gemm_tile(T);
+    const int t0 = tile.x, nt = tile.y;
+    if (nt <= 0) return;
     const int r = get_global_id(0);
-    const int t0 = get_global_id(1) * GEMM_TQ;
-    if (r >= M) return;
-    const int K = nb * 32;
-    const int nt = min(GEMM_TQ, T - t0);
-    float acc[GEMM_TQ];
-    for (int t = 0; t < GEMM_TQ; ++t) acc[t] = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        const size_t i = (size_t)b * M_pad + r;
-        const uint4 lo = qs[i];
-        const uint2 h = hi[i];
-        const float2 s = convert_float2(sc[i]) * vload_half(i, d);
-        const float4 w0 = q6_quad(lo.x, h.x) * s.x, w1 = q6_quad(lo.y, h.x >> 8) * s.x;
-        const float4 w2 = q6_quad(lo.z, h.x >> 16) * s.x, w3 = q6_quad(lo.w, h.x >> 24) * s.x;
-        const float4 w4 = q6_quad(lo.x >> 4, h.y) * s.y, w5 = q6_quad(lo.y >> 4, h.y >> 8) * s.y;
-        const float4 w6 = q6_quad(lo.z >> 4, h.y >> 16) * s.y, w7 = q6_quad(lo.w >> 4, h.y >> 24) * s.y;
-        __global const half* xb = x + (size_t)t0 * K + b * 32;
-        for (int t = 0; t < GEMM_TQ; ++t) {
-            if (t < nt) {
-                __global const half* xt = xb + (size_t)t * K;
-                acc[t] += dot(w0, vload_half4(0, xt)) + dot(w1, vload_half4(1, xt)) + dot(w2, vload_half4(2, xt)) +
-                          dot(w3, vload_half4(3, xt)) + dot(w4, vload_half4(4, xt)) + dot(w5, vload_half4(5, xt)) +
-                          dot(w6, vload_half4(6, xt)) + dot(w7, vload_half4(7, xt));
+    const int ts = get_local_id(1);
+    const int TS = get_local_size(1);
+    float acc[GEMM_TPL];
+#pragma unroll
+    for (int j = 0; j < GEMM_TPL; ++j) acc[j] = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += GEMM_KC / 32) {
+        const int nbc = min(GEMM_KC / 32, nb - b0);
+        gemm_stage(x, xs, nb * 32, t0, nt, b0 * 32, nbc);
+        for (int bb = 0; bb < nbc; ++bb) {
+            const size_t i = (size_t)(b0 + bb) * M_pad + r;
+            const uint4 lo = qs[i];
+            const uint2 h = hi[i];
+            const float2 s = convert_float2(sc[i]) * vload_half(i, d);
+            const float8 w0 = (float8)(q6_quad(lo.x, h.x), q6_quad(lo.y, h.x >> 8)) * s.x;                // 0-7
+            const float8 w1 = (float8)(q6_quad(lo.z, h.x >> 16), q6_quad(lo.w, h.x >> 24)) * s.x;         // 8-15
+            const float8 w2 = (float8)(q6_quad(lo.x >> 4, h.y), q6_quad(lo.y >> 4, h.y >> 8)) * s.y;      // 16-23
+            const float8 w3 = (float8)(q6_quad(lo.z >> 4, h.y >> 16), q6_quad(lo.w >> 4, h.y >> 24)) * s.y;  // 24-31
+            __local const half* xb = xs + bb * 32;
+#pragma unroll
+            for (int j = 0; j < GEMM_TPL; ++j) {
+                if (ts + j * TS < nt) {
+                    __local const half* xt = xb + (ts + j * TS) * GEMM_KC;
+                    acc[j] += hsum8(w0 * vload_half8(0, xt) + w1 * vload_half8(1, xt) + w2 * vload_half8(2, xt) +
+                                    w3 * vload_half8(3, xt));
+                }
             }
         }
     }
-    for (int t = 0; t < GEMM_TQ; ++t) {
-        if (t < nt) store_out(y, (size_t)(t0 + t) * ldy + row0 + r, bias, row0 + r, acc[t], accumulate);
+    if (r < M) {
+#pragma unroll
+        for (int j = 0; j < GEMM_TPL; ++j) {
+            const int t = ts + j * TS;
+            if (t < nt) store_out(y, (size_t)(t0 + t) * ldy + row0 + r, bias, row0 + r, acc[j], accumulate);
+        }
     }
 }
 
@@ -303,30 +389,43 @@ __kernel void gemv_f16(__global const half* w, __global const half* x, __global 
 __kernel void gemm_f16(__global const half* w, __global const half* x, __global float* y, __global const float* bias,
                        const int M, const int M_pad, const int nb, const int row0, const int T, const int ldy,
                        const int accumulate) {
+    __local uint4 xs_raw[GEMM_TT * GEMM_KC / 8];
+    __local half* xs = (__local half*)xs_raw;
+    const int2 tile = gemm_tile(T);
+    const int t0 = tile.x, nt = tile.y;
+    if (nt <= 0) return;
     const int r = get_global_id(0);
-    const int t0 = get_global_id(1) * GEMM_TQ;
-    if (r >= M) return;
-    const int K = nb * 32;
-    const int nt = min(GEMM_TQ, T - t0);
-    float acc[GEMM_TQ];
-    for (int t = 0; t < GEMM_TQ; ++t) acc[t] = 0.0f;
-    for (int b = 0; b < nb; ++b) {
-        const float8 w0 = vload_half8((size_t)(4 * b + 0) * M_pad + r, w);
-        const float8 w1 = vload_half8((size_t)(4 * b + 1) * M_pad + r, w);
-        const float8 w2 = vload_half8((size_t)(4 * b + 2) * M_pad + r, w);
-        const float8 w3 = vload_half8((size_t)(4 * b + 3) * M_pad + r, w);
-        __global const half* xb = x + (size_t)t0 * K + b * 32;
-        for (int t = 0; t < GEMM_TQ; ++t) {
-            if (t < nt) {
-                __global const half* xt = xb + (size_t)t * K;
-                const float8 x0 = vload_half8(0, xt), x1 = vload_half8(1, xt), x2 = vload_half8(2, xt), x3 = vload_half8(3, xt);
-                acc[t] += dot(w0.lo, x0.lo) + dot(w0.hi, x0.hi) + dot(w1.lo, x1.lo) + dot(w1.hi, x1.hi) +
-                          dot(w2.lo, x2.lo) + dot(w2.hi, x2.hi) + dot(w3.lo, x3.lo) + dot(w3.hi, x3.hi);
+    const int ts = get_local_id(1);
+    const int TS = get_local_size(1);
+    float acc[GEMM_TPL];
+#pragma unroll
+    for (int j = 0; j < GEMM_TPL; ++j) acc[j] = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += GEMM_KC / 32) {
+        const int nbc = min(GEMM_KC / 32, nb - b0);
+        gemm_stage(x, xs, nb * 32, t0, nt, b0 * 32, nbc);
+        for (int bb = 0; bb < nbc; ++bb) {
+            const int b = b0 + bb;
+            const float8 w0 = vload_half8((size_t)(4 * b + 0) * M_pad + r, w);
+            const float8 w1 = vload_half8((size_t)(4 * b + 1) * M_pad + r, w);
+            const float8 w2 = vload_half8((size_t)(4 * b + 2) * M_pad + r, w);
+            const float8 w3 = vload_half8((size_t)(4 * b + 3) * M_pad + r, w);
+            __local const half* xb = xs + bb * 32;
+#pragma unroll
+            for (int j = 0; j < GEMM_TPL; ++j) {
+                if (ts + j * TS < nt) {
+                    __local const half* xt = xb + (ts + j * TS) * GEMM_KC;
+                    acc[j] += hsum8(w0 * vload_half8(0, xt) + w1 * vload_half8(1, xt) + w2 * vload_half8(2, xt) +
+                                    w3 * vload_half8(3, xt));
+                }
             }
         }
     }
-    for (int t = 0; t < GEMM_TQ; ++t) {
-        if (t < nt) store_out(y, (size_t)(t0 + t) * ldy + row0 + r, bias, row0 + r, acc[t], accumulate);
+    if (r < M) {
+#pragma unroll
+        for (int j = 0; j < GEMM_TPL; ++j) {
+            const int t = ts + j * TS;
+            if (t < nt) store_out(y, (size_t)(t0 + t) * ldy + row0 + r, bias, row0 + r, acc[j], accumulate);
+        }
     }
 }
 
@@ -511,9 +610,10 @@ __kernel void argmax_f32(__global const float* x, const int n, __global int* out
 }
 
 // ---------------------------------------------------------------------------
-// Grouped-query attention over the fp16 KV cache. One work-group of ATT_WG
-// items per (query head, token); keys are processed in chunks of ATT_CHUNK
-// with an online softmax, so any context length fits in local memory.
+// Grouped-query attention over the fp16 KV cache with an online softmax, so
+// any context length fits in local memory. Decode runs one work-group of
+// ATT_WG items per query head over chunks of ATT_CHUNK keys; prefill runs one
+// per (query head, tile of ATT_QT tokens) over blocks of ATT_WG keys.
 // ---------------------------------------------------------------------------
 
 inline float wg_max(float v, __local float* red) {
@@ -605,17 +705,116 @@ __kernel void gqa_attention_decode(__global const float* q, __global const half*
            s_q, s_p, red);
 }
 
-// T tokens at positions pos0..: work-group (h, t) attends causally to pos0 + t + 1 keys.
+// T tokens at positions pos0..: work-group (h, i) computes query head h for
+// tokens [i * ATT_QT, i * ATT_QT + ATT_QT), each attending causally to the keys
+// at positions <= its own. Keys and values stream through in blocks of ATT_WG
+// and every block is read once per ATT_QT tokens instead of once per token.
+// Score phase: work-item j owns key c0 + j; value phase: it owns dimensions
+// j, j + ATT_WG, ... of every query in the tile.
 __kernel void gqa_attention_prefill(__global const float* q, __global const half* kc, __global const half* vc,
                                     __global half* out, const int n_head, const int group, const int kv_dim,
-                                    const int pos0, const float scale) {
-    __local float s_q[HEAD_DIM];
-    __local float s_p[ATT_CHUNK];
-    __local float red[ATT_WG];
+                                    const int pos0, const float scale, const int T) {
+    __local float s_q[ATT_QT * HEAD_DIM];     // scaled queries, zero past the last token
+    __local float4 s_p4[ATT_WG * ATT_QT / 4];  // [key][query]: scores, then probabilities
+    __local float s_m[ATT_QT];                // running max per query
+    __local float s_l[ATT_QT];                // running sum per query
+    __local float s_a[ATT_QT];                // rescale of the earlier blocks per query
+    __local float* s_p = (__local float*)s_p4;
+    const int lid = get_local_id(0);
     const int h = get_group_id(0);
-    const int t = get_group_id(1);
-    const size_t off = ((size_t)t * n_head + h) * HEAD_DIM;
-    attend(q + off, kc, vc, out + off, (h / group) * HEAD_DIM, kv_dim, pos0 + t + 1, scale, s_q, s_p, red);
+    const int tq0 = get_group_id(1) * ATT_QT;
+    const int nq = min(ATT_QT, T - tq0);
+    const int kv_off = (h / group) * HEAD_DIM;
+    const int last = pos0 + tq0 + nq - 1;  // position of the tile's last query
+
+    for (int i = lid; i < ATT_QT * HEAD_DIM; i += ATT_WG) {
+        const int qi = i / HEAD_DIM;
+        s_q[i] = qi < nq ? q[((size_t)(tq0 + qi) * n_head + h) * HEAD_DIM + (i - qi * HEAD_DIM)] * scale : 0.0f;
+    }
+    if (lid < ATT_QT) {
+        s_m[lid] = -FLT_MAX;
+        s_l[lid] = 0.0f;
+    }
+    float o[ATT_QT * ATT_NACC];
+#pragma unroll
+    for (int i = 0; i < ATT_QT * ATT_NACC; ++i) o[i] = 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int c0 = 0; c0 <= last; c0 += ATT_WG) {
+        const int key = c0 + lid;
+        float sc[ATT_QT];
+#pragma unroll
+        for (int i = 0; i < ATT_QT; ++i) sc[i] = 0.0f;
+        if (key <= last) {
+            __global const half* kr = kc + (size_t)key * kv_dim + kv_off;
+            for (int dd = 0; dd < HEAD_DIM; dd += 8) {
+                const float8 k8 = vload_half8(0, kr + dd);
+#pragma unroll
+                for (int i = 0; i < ATT_QT; ++i) {
+                    const float8 q8 = vload8(0, s_q + i * HEAD_DIM + dd);
+                    sc[i] += dot(k8.lo, q8.lo) + dot(k8.hi, q8.hi);
+                }
+            }
+        }
+        // Query i (at position pos0 + tq0 + i) sees keys up to its own position.
+#pragma unroll
+        for (int i = 0; i < ATT_QT; ++i) s_p[lid * ATT_QT + i] = key <= pos0 + tq0 + i ? sc[i] : -FLT_MAX;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid < ATT_QT) {
+            float mx = -FLT_MAX;
+            for (int j = 0; j < ATT_WG; ++j) mx = fmax(mx, s_p[j * ATT_QT + lid]);
+            const float m_new = fmax(s_m[lid], mx);
+            s_a[lid] = c0 == 0 ? 0.0f : exp(s_m[lid] - m_new);
+            s_m[lid] = m_new;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+#pragma unroll
+        for (int i = 0; i < ATT_QT; ++i) {
+            const float s = s_p[lid * ATT_QT + i];
+            s_p[lid * ATT_QT + i] = key <= pos0 + tq0 + i ? exp(s - s_m[i]) : 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid < ATT_QT) {
+            float sum = 0.0f;
+            for (int j = 0; j < ATT_WG; ++j) sum += s_p[j * ATT_QT + lid];
+            s_l[lid] = s_l[lid] * s_a[lid] + sum;
+        }
+#pragma unroll
+        for (int i = 0; i < ATT_QT; ++i) {
+#pragma unroll
+            for (int a = 0; a < ATT_NACC; ++a) o[i * ATT_NACC + a] *= s_a[i];
+        }
+        const int kn = min(ATT_WG, last + 1 - c0);
+        for (int j = 0; j < kn; ++j) {
+            __global const half* vr = vc + (size_t)(c0 + j) * kv_dim + kv_off;
+#pragma unroll
+            for (int a = 0; a < ATT_NACC; ++a) {
+                const int dd = lid + a * ATT_WG;
+                const float v = dd < HEAD_DIM ? vload_half(dd, vr) : 0.0f;
+#pragma unroll
+                for (int i4 = 0; i4 < ATT_QT / 4; ++i4) {
+                    const float4 p = s_p4[j * (ATT_QT / 4) + i4];
+                    o[(4 * i4 + 0) * ATT_NACC + a] += p.x * v;
+                    o[(4 * i4 + 1) * ATT_NACC + a] += p.y * v;
+                    o[(4 * i4 + 2) * ATT_NACC + a] += p.z * v;
+                    o[(4 * i4 + 3) * ATT_NACC + a] += p.w * v;
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+#pragma unroll
+    for (int i = 0; i < ATT_QT; ++i) {
+        if (i < nq) {
+            const float inv = 1.0f / s_l[i];
+            __global half* oi = out + ((size_t)(tq0 + i) * n_head + h) * HEAD_DIM;
+#pragma unroll
+            for (int a = 0; a < ATT_NACC; ++a) {
+                const int dd = lid + a * ATT_WG;
+                if (dd < HEAD_DIM) vstore_half_rte(o[i * ATT_NACC + a] * inv, dd, oi);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

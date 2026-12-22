@@ -299,7 +299,32 @@ TEST_CASE("cpu: rmsnorm, rope, swiglu and attention match FP64") {
     expect(compare(out.data(), ref_out.data(), hd), 1e-5, 0.9999999, "attention head (300 keys)");
 }
 
-TEST_CASE("opencl: every matrix kernel matches FP64 (GEMV, GEMM, bias, shards)") {
+TEST_CASE("opencl: gemm_launch tiles cover every token within the work-group's capacity") {
+    for (const int64_t rows_pad : {128, 256, 3072, 8192, 128256}) {
+        for (const int tokens : {2, 5, 11, 16, 33, 64, 100, 256}) {
+            for (const size_t local_size : {size_t{128}, size_t{64}, size_t{1}}) {
+                for (const unsigned cus : {1u, 6u, 10u}) {
+                    const GemmLaunch g = gemm_launch(rows_pad, tokens, local_size, cus);
+                    const size_t slots = g.local[1];
+                    const size_t tiles = g.global[1] / slots;
+                    const size_t tile = (static_cast<size_t>(tokens) + tiles - 1) / tiles;
+                    CHECK_EQ(g.local[0] * slots, local_size);
+                    CHECK_EQ(g.global[0], static_cast<size_t>(rows_pad));
+                    CHECK_EQ(g.global[0] % g.local[0], size_t{0});
+                    CHECK_EQ(g.global[1] % slots, size_t{0});
+                    CHECK(tile <= slots * kGemmTokensPerItem);  // fits the work-items' accumulators
+                    CHECK(tile <= kGemmSlots * kGemmTokensPerItem);  // and the local tile (GEMM_TT)
+                    CHECK((tiles - 1) * tile < static_cast<size_t>(tokens));  // no empty tile
+                }
+            }
+        }
+    }
+    // A large matrix keeps full 16-token tiles; a small one is spread over shorter tiles.
+    CHECK_EQ(gemm_launch(8192, 64, 128, 6).global[1], size_t{16});
+    CHECK_EQ(gemm_launch(128, 64, 128, 6).global[1], size_t{64});
+}
+
+TEST_CASE("opencl: every matrix kernel matches FP64 (GEMV split-K, GEMM tiles, bias, shards)") {
     const auto ctx = try_opencl();
     if (!ctx) return;
     std::printf("    device: %s\n", ctx->info().summary().c_str());
@@ -313,12 +338,14 @@ TEST_CASE("opencl: every matrix kernel matches FP64 (GEMV, GEMM, bias, shards)")
                    {GpuFormat::Q6, "gemv_q6", "gemm_q6"},
                    {GpuFormat::F16, "gemv_f16", "gemm_f16"}};
     std::mt19937 rng(4);
-    const int64_t k = 768, m = 200;
-    const int n_tok = 11;  // exercises a partial GEMM token tile
+    const int64_t m = 200;
+    const int max_tokens = 64;
     // Half-precision Q4_0 arithmetic on cl_khr_fp16 devices; fp32 accumulation otherwise.
     const double base_tol = ctx->info().fp16 ? 3e-3 : 1e-4;
     for (const GgmlType type : {GgmlType::Q4_0, GgmlType::Q4_1, GgmlType::Q5_0, GgmlType::Q5_1, GgmlType::Q8_0,
                                 GgmlType::Q6_K, GgmlType::F16, GgmlType::F32}) {
+        // 25 blocks per row end in a partial 4-block GEMM step; Q6_K rows are whole 256-element super-blocks.
+        const int64_t k = type == GgmlType::Q6_K ? 768 : 800;
         const std::vector<uint8_t> data = random_tensor(type, k, m, rng, 0.1f);
         const GgufTensor w = view_tensor("w", type, k, m, data);
         const GpuFormat format = gpu_format_for(type);
@@ -329,7 +356,7 @@ TEST_CASE("opencl: every matrix kernel matches FP64 (GEMV, GEMM, bias, shards)")
         cl::Kernel gemm = ctx->kernel(names.gemm);
 
         // Activations as the GPU sees them: fp16. The reference uses the same rounded values.
-        const std::vector<float> xf = random_vector(static_cast<size_t>(k * n_tok), rng);
+        const std::vector<float> xf = random_vector(static_cast<size_t>(k * max_tokens), rng);
         std::vector<uint16_t> xh(xf.size());
         std::vector<double> xr(xf.size());
         for (size_t i = 0; i < xf.size(); ++i) {
@@ -337,9 +364,14 @@ TEST_CASE("opencl: every matrix kernel matches FP64 (GEMV, GEMM, bias, shards)")
             xr[i] = fp16_to_fp32(xh[i]);
         }
         const std::vector<float> bias = random_vector(static_cast<size_t>(m), rng, 0.1f);
+        std::vector<std::vector<double>> ref(max_tokens);
+        for (int t = 0; t < max_tokens; ++t) {
+            ref[static_cast<size_t>(t)] = ref_matvec(w, xr.data() + t * k);
+            for (int64_t r = 0; r < m; ++r) ref[static_cast<size_t>(t)][static_cast<size_t>(r)] += bias[static_cast<size_t>(r)];
+        }
         cl::Buffer x = ctx->buffer(xh.size() * 2);
         cl::Buffer b = ctx->buffer(bias.size() * 4);
-        cl::Buffer y = ctx->buffer(static_cast<size_t>(m * n_tok) * 4);
+        cl::Buffer y = ctx->buffer(static_cast<size_t>(m * max_tokens) * 4);
         ctx->write(x, xh.data(), xh.size() * 2);
         ctx->write(b, bias.data(), bias.size() * 4);
 
@@ -360,16 +392,21 @@ TEST_CASE("opencl: every matrix kernel matches FP64 (GEMV, GEMM, bias, shards)")
             }
             bufs.push_back(std::move(comp));
         }
-        // GEMV with 1, 4 and 16 split-K slices and GEMM, writing or accumulating into y.
+        // GEMV with 1, 4 and 16 split-K slices; GEMM in every tile shape the backend launches: one
+        // partial tile, several equal tiles, the full 32-token tile and a single token slot per row.
         const struct {
-            bool batched;
-            int split;
+            int tokens;
+            int split;  // GEMV split-K slices
+            int tiles;  // GEMM token tiles
+            int slots;  // GEMM token slots per row
             bool accumulate;
-        } modes[] = {{false, 1, false}, {false, 4, false}, {false, 16, true}, {true, 1, false}, {true, 1, true}};
+        } modes[] = {{1, 1, 0, 0, false}, {1, 4, 0, 0, false}, {1, 16, 0, 0, true},
+                     {5, 0, 1, 4, false}, {11, 0, 1, 4, true}, {11, 0, 3, 2, false},
+                     {37, 0, 10, 1, true}, {64, 0, 4, 4, false}, {64, 0, 8, 4, true}};
         for (const auto& mode : modes) {
-            const cl::Kernel& kern = mode.batched ? gemm : gemv;
-            const int tokens = mode.batched ? n_tok : 1;
-            const std::vector<float> y0 = random_vector(static_cast<size_t>(m * tokens), rng);
+            const bool batched = mode.tokens > 1;
+            const cl::Kernel& kern = batched ? gemm : gemv;
+            const std::vector<float> y0 = random_vector(static_cast<size_t>(m * mode.tokens), rng);
             if (mode.accumulate) ctx->write(y, y0.data(), y0.size() * 4);
             for (size_t si = 0; si < shards.size(); ++si) {
                 const PackedShard& s = shards[si];
@@ -389,33 +426,104 @@ TEST_CASE("opencl: every matrix kernel matches FP64 (GEMV, GEMM, bias, shards)")
                 ctx->arg(kern, i++, static_cast<int32_t>(s.nb));
                 ctx->arg(kern, i++, static_cast<int32_t>(s.row0));
                 if (format == GpuFormat::Q8A) ctx->arg(kern, i++, static_cast<int32_t>(s.has_min ? 1 : 0));
-                if (mode.batched) {
-                    ctx->arg(kern, i++, static_cast<int32_t>(tokens));
+                if (batched) {
+                    ctx->arg(kern, i++, static_cast<int32_t>(mode.tokens));
                     ctx->arg(kern, i++, static_cast<int32_t>(m));
                 }
                 ctx->arg(kern, i++, static_cast<int32_t>(mode.accumulate ? 1 : 0));
                 size_t wg = kMatmulLocalSize;  // power of two dividing rows_pad, as the backend picks
                 while (wg > kern.max_work_group()) wg /= 2;
-                const size_t split = static_cast<size_t>(mode.split);
-                const size_t global[2] = {static_cast<size_t>(s.rows_pad),
-                                          mode.batched ? static_cast<size_t>((tokens + 7) / 8) : split};
-                const size_t local[2] = {mode.batched ? wg : wg / split, mode.batched ? 1 : split};
+                const size_t split = static_cast<size_t>(batched ? mode.slots : mode.split);
+                const size_t groups = batched ? static_cast<size_t>(mode.tiles) * split : split;
+                const size_t global[2] = {static_cast<size_t>(s.rows_pad), groups};
+                const size_t local[2] = {wg / split, split};
                 ctx->launch(kern, 2, global, local);
             }
-            std::vector<float> got(static_cast<size_t>(m * tokens));
+            std::vector<float> got(static_cast<size_t>(m * mode.tokens));
             ctx->read(y, got.data(), got.size() * 4);
-            for (int t = 0; t < tokens; t += mode.batched ? 5 : 1) {
-                std::vector<double> ref = ref_matvec(w, xr.data() + t * k);
-                for (int64_t r = 0; r < m; ++r) {
-                    ref[static_cast<size_t>(r)] += bias[static_cast<size_t>(r)];
-                    if (mode.accumulate) ref[static_cast<size_t>(r)] += y0[static_cast<size_t>(t * m + r)];
+            Stats worst;
+            for (int t = 0; t < mode.tokens; ++t) {
+                std::vector<double> want = ref[static_cast<size_t>(t)];
+                if (mode.accumulate) {
+                    for (int64_t r = 0; r < m; ++r) want[static_cast<size_t>(r)] += y0[static_cast<size_t>(t * m + r)];
                 }
-                expect(compare(got.data() + t * m, ref.data(), static_cast<size_t>(m)), tol, 0.99999,
-                       std::string(mode.batched ? names.gemm : names.gemv) + " " + ggml_type_name(type) +
-                           (mode.batched ? "" : " split " + std::to_string(mode.split)) +
-                           (mode.accumulate ? " +=" : "") + " t" + std::to_string(t));
+                const Stats s = compare(got.data() + t * m, want.data(), static_cast<size_t>(m));
+                worst.max_abs = std::max(worst.max_abs, s.max_abs);
+                worst.max_rel = std::max(worst.max_rel, s.max_rel);
+                worst.cosine = std::min(worst.cosine, s.cosine);
+            }
+            const int tile = batched ? (mode.tokens + mode.tiles - 1) / mode.tiles : 1;
+            expect(worst, tol, 0.99999,
+                   std::string(batched ? names.gemm : names.gemv) + " " + ggml_type_name(type) +
+                       (batched ? " T" + std::to_string(mode.tokens) + " tile " + std::to_string(tile) + "x" +
+                                      std::to_string(mode.slots)
+                                : " split " + std::to_string(mode.split)) +
+                       (mode.accumulate ? " +=" : ""));
+        }
+    }
+}
+
+TEST_CASE("opencl: prefill attention matches FP64 (query tiles, key blocks, causal mask, GQA)") {
+    const auto ctx = try_opencl();
+    if (!ctx) return;
+    const int hd = 64, n_head = 6, n_head_kv = 2, kv_dim = n_head_kv * hd, group = n_head / n_head_kv;
+    ctx->build(kKernelSource, opencl_build_options(ctx->info(), hd));
+    cl::Kernel kern = ctx->kernel("gqa_attention_prefill");
+    std::mt19937 rng(21);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+    // (cached positions, new tokens): a partial query tile, tiles spanning a key block boundary,
+    // and several 64-key blocks behind a short prompt.
+    for (const auto& [pos0, n] : {std::pair<int, int>{0, 5}, {0, 20}, {100, 37}, {250, 9}}) {
+        const int n_keys = pos0 + n;
+        std::vector<float> q(static_cast<size_t>(n * n_head * hd));
+        for (float& v : q) v = nd(rng);
+        std::vector<uint16_t> kc(static_cast<size_t>(n_keys * kv_dim)), vc(kc.size());
+        for (uint16_t& v : kc) v = fp32_to_fp16(nd(rng));
+        for (uint16_t& v : vc) v = fp32_to_fp16(nd(rng));
+        cl::Buffer bq = ctx->buffer(q.size() * 4), bk = ctx->buffer(kc.size() * 2), bv = ctx->buffer(vc.size() * 2);
+        cl::Buffer bo = ctx->buffer(q.size() * 2);
+        ctx->write(bq, q.data(), q.size() * 4);
+        ctx->write(bk, kc.data(), kc.size() * 2);
+        ctx->write(bv, vc.data(), vc.size() * 2);
+        ctx->args(kern, bq, bk, bv, bo, n_head, group, kv_dim, pos0, scale, n);
+        const size_t global[2] = {static_cast<size_t>(n_head) * kAttentionLocal,
+                                  (static_cast<size_t>(n) + kAttentionTile - 1) / kAttentionTile};
+        const size_t local[2] = {kAttentionLocal, 1};
+        ctx->launch(kern, 2, global, local);
+        std::vector<uint16_t> out(q.size());
+        ctx->read(bo, out.data(), out.size() * 2);
+
+        Stats worst;
+        std::vector<float> got(static_cast<size_t>(hd));
+        for (int t = 0; t < n; ++t) {
+            for (int h = 0; h < n_head; ++h) {
+                const size_t qo = (static_cast<size_t>(t) * n_head + h) * hd;
+                const int kv_off = (h / group) * hd;
+                const int keys = pos0 + t + 1;
+                std::vector<double> s(static_cast<size_t>(keys)), want(static_cast<size_t>(hd), 0.0);
+                double mx = -1e300, sum = 0.0;
+                for (int j = 0; j < keys; ++j) {
+                    double dot = 0.0;
+                    for (int e = 0; e < hd; ++e) dot += q[qo + e] * fp16_to_fp32(kc[static_cast<size_t>(j * kv_dim + kv_off + e)]);
+                    s[static_cast<size_t>(j)] = dot * scale;
+                    mx = std::max(mx, s[static_cast<size_t>(j)]);
+                }
+                for (double& v : s) sum += (v = std::exp(v - mx));
+                for (int j = 0; j < keys; ++j) {
+                    for (int e = 0; e < hd; ++e) {
+                        want[static_cast<size_t>(e)] += s[static_cast<size_t>(j)] / sum * fp16_to_fp32(vc[static_cast<size_t>(j * kv_dim + kv_off + e)]);
+                    }
+                }
+                for (int e = 0; e < hd; ++e) got[static_cast<size_t>(e)] = fp16_to_fp32(out[qo + e]);
+                const Stats st = compare(got.data(), want.data(), static_cast<size_t>(hd));
+                worst.max_abs = std::max(worst.max_abs, st.max_abs);
+                worst.max_rel = std::max(worst.max_rel, st.max_rel);
+                worst.cosine = std::min(worst.cosine, st.cosine);
             }
         }
+        // The output is stored as fp16.
+        expect(worst, 2e-3, 0.99999, "prefill attention pos0 " + std::to_string(pos0) + " T " + std::to_string(n));
     }
 }
 
@@ -557,8 +665,8 @@ TEST_CASE("model: OpenCL backend matches the FP64 reference (prefill, decode, lo
         bo.max_batch = 16;
         const auto gpu = create_backend(BackendKind::OpenCL, *model, bo);
         std::vector<float> prefill(static_cast<size_t>(model->config().n_vocab));
-        gpu->forward(tokens.data(), 16, 0, nullptr);
-        gpu->forward(tokens.data() + 16, 4, 16, prefill.data());
+        gpu->forward(tokens.data(), 13, 0, nullptr);  // partial attention and GEMM tiles in both chunks
+        gpu->forward(tokens.data() + 13, 7, 13, prefill.data());
         expect(compare(prefill.data(), ref.data(), prefill.size()), 2e-2, 0.9995, arch + ": opencl prefill vs FP64");
         CHECK_EQ(cpu::argmax(prefill.data(), static_cast<int64_t>(prefill.size())), argmax_d(ref));
 
@@ -573,14 +681,18 @@ TEST_CASE("model: OpenCL backend matches the FP64 reference (prefill, decode, lo
                      return cpu::argmax(step.data(), static_cast<int64_t>(step.size()));
                  }());
 
-        // Long context: 280 positions crosses the 256-key attention chunk.
+        // Long context: prefill in 13-token chunks (partial query tiles across 64-key blocks), then
+        // decode past the 256-key chunk of the single-token attention.
         const std::vector<int32_t> long_tokens = random_tokens(280, model->config().n_vocab, 9);
         const std::vector<double> long_ref = reference_logits(*model, long_tokens);
         const auto gpu3 = create_backend(BackendKind::OpenCL, *model, bo);
-        for (int i = 0; i < 280; i += 16) {
-            const int n = std::min(16, 280 - i);
-            gpu3->forward(long_tokens.data() + i, n, i, i + n == 280 ? step.data() : nullptr);
+        int pos = 0;
+        while (pos < 270) {
+            const int n = std::min(13, 270 - pos);
+            gpu3->forward(long_tokens.data() + pos, n, pos, nullptr);
+            pos += n;
         }
+        for (; pos < 280; ++pos) gpu3->forward(&long_tokens[static_cast<size_t>(pos)], 1, pos, step.data());
         expect(compare(step.data(), long_ref.data(), step.size()), 3e-2, 0.999, arch + ": opencl 280-token context vs FP64");
     }
 }

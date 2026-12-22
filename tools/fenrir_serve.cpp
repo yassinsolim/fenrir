@@ -1,5 +1,6 @@
 // fenrir-serve: OpenAI-compatible HTTP/1.1 + SSE server. The model loads on
-// the first chat request and unloads after --sleep-idle-seconds of inactivity.
+// the first chat request (or POST /models/load) and unloads after
+// --sleep-idle-seconds of inactivity (or POST /models/unload).
 #include <signal.h>
 
 #include <atomic>
@@ -20,6 +21,7 @@
 #include "engine/transformer.hpp"
 #include "server/http.hpp"
 #include "server/json.hpp"
+#include "server/web_ui.hpp"
 
 using namespace fenrir;
 
@@ -33,7 +35,8 @@ void usage() {
                  "  --port N               listen port (default: 8080)\n"
                  "  --alias NAME           model id reported to clients (default: file name)\n"
                  "  --sleep-idle-seconds N unload the model after N idle seconds, 0 = never (default: 300)\n\n"
-                 "endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /models/unload\n",
+                 "endpoints: GET / (chat UI), GET /health, GET /v1/models, POST /v1/chat/completions,\n"
+                 "           POST /models/load, POST /models/unload\n",
                  tools::kCommonUsage);
 }
 
@@ -97,6 +100,11 @@ public:
         } release{this};
         if (!transformer_) load_locked();
         fn(*transformer_, *template_);
+    }
+
+    // Loads the model now instead of on the first chat request.
+    void load() {
+        with_model([](Transformer&, const ChatTemplate&) {});
     }
 
     void unload(const char* reason) {
@@ -347,7 +355,9 @@ void handle_chat(const http::Request& req, http::Connection& conn, ModelHost& ho
 void handle(const http::Request& req, http::Connection& conn, ModelHost& host) {
     const bool get = req.method == "GET";
     const bool post = req.method == "POST";
-    if (req.path == "/health" && get) {
+    if ((req.path == "/" || req.path == "/index.html") && get) {
+        conn.respond(200, "text/html; charset=utf-8", web::chat_page());
+    } else if (req.path == "/health" && get) {
         json::Value body = json::Value::object();
         body.set("status", "ok");
         body.set("loaded", host.loaded());
@@ -376,14 +386,26 @@ void handle(const http::Request& req, http::Connection& conn, ModelHost& host) {
         conn.respond_json(200, body.dump());
     } else if (req.path == "/v1/chat/completions" && post) {
         handle_chat(req, conn, host);
+    } else if (req.path == "/models/load" && post) {
+        try {
+            host.load();
+        } catch (const std::exception& e) {
+            conn.respond_json(500, error_body(e.what(), "server_error").dump());
+            return;
+        }
+        json::Value body = json::Value::object();
+        body.set("status", "ok");
+        body.set("loaded", true);
+        conn.respond_json(200, body.dump());
     } else if (req.path == "/models/unload" && post) {
         host.unload("unload request");
         json::Value body = json::Value::object();
         body.set("status", "ok");
         body.set("loaded", false);
         conn.respond_json(200, body.dump());
-    } else if (req.path == "/health" || req.path == "/v1/models" || req.path == "/models" ||
-               req.path == "/v1/chat/completions" || req.path == "/models/unload") {
+    } else if (req.path == "/" || req.path == "/index.html" || req.path == "/health" || req.path == "/v1/models" ||
+               req.path == "/models" || req.path == "/v1/chat/completions" || req.path == "/models/load" ||
+               req.path == "/models/unload") {
         conn.respond_json(405, error_body("method not allowed", "invalid_request_error").dump());
     } else {
         conn.respond_json(404, error_body("no route for " + req.method + " " + req.path, "invalid_request_error").dump());
@@ -423,8 +445,8 @@ int main(int argc, char** argv) {
         http::Server server(options.host, options.port);
         ModelHost host(options);
         std::thread([&host] { host.idle_loop(); }).detach();
-        log::info("listening on http://%s:%d (model '%s' loads on first request; idle unload %s)", options.host.c_str(),
-                  options.port, host.id().c_str(),
+        log::info("listening on http://%s:%d (chat UI at /; model '%s' loads on first request; idle unload %s)",
+                  options.host.c_str(), options.port, host.id().c_str(),
                   options.idle_seconds > 0 ? (std::to_string(options.idle_seconds) + " s").c_str() : "off");
         server.run([&host](const http::Request& req, http::Connection& conn) { handle(req, conn, host); });
     } catch (const std::exception& e) {

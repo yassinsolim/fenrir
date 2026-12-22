@@ -51,13 +51,27 @@ F16. Rows are padded to 128 and a matrix is split into row shards so no buffer e
 
 **Kernels** (`kernels_cl.hpp`, one embedded source compiled at load):
 `gemv_*` for decode with split-K work-groups (small matrices use several slices per row to
-fill the GPU), `gemm_*` for prefill (one row by 8 tokens per work-item so each weight block
-is fetched once per 8 tokens), `embed_*` gather straight from the GPU-layout table,
+fill the GPU), `gemm_*` for prefill, `embed_*` gather straight from the GPU-layout table,
 `rmsnorm_f32`, `rope_f32` (q and k in one launch, adjacent or NeoX), `kv_cache_update`,
-`gqa_attention_decode` / `_prefill` (online softmax over 256-key chunks, so any context
-fits local memory), `swiglu_mul`, `argmax_f32`. Matmul epilogues add bias and can accumulate
-into the residual stream, so there is no separate residual kernel. With `cl_khr_fp16` the Q4_0
-loops multiply in half precision; otherwise the same code runs in fp32.
+`gqa_attention_decode` / `_prefill`, `swiglu_mul`, `argmax_f32`. Matmul epilogues add bias
+and can accumulate into the residual stream, so there is no separate residual kernel. With
+`cl_khr_fp16` the Q4_0 loops multiply in half precision; otherwise the same code runs in fp32.
+
+**Prefill GEMM.** A work-group of 64 rows x 2 token slots owns 64 output rows and a tile of
+up to 32 tokens; each work-item keeps 16 tokens' accumulators in registers. The tile's
+activations are staged 128 columns at a time in local memory with coalesced 16-byte loads and
+then read by every work-item as broadcasts, while the lanes of a wave read consecutive rows'
+weight vectors. A weight block is therefore fetched once per 32-token tile and an activation
+once per work-group (previously one work-item computed one row for 8 tokens, fetching every
+weight block once per 8 tokens and every activation from global memory once per row).
+`gemm_launch()` shortens the tiles (down to 8 tokens) when a small matrix would leave compute
+units idle; the kernels derive their tile from the number of work-groups.
+
+**Attention.** Both kernels use an online softmax over the fp16 KV cache, so any context
+fits local memory. Decode runs one work-group per query head over 256-key chunks. Prefill
+runs one work-group per (query head, 8-token tile) over 64-key blocks: work-item j scores key
+j against all eight queries, then accumulates head dimensions j, j + 64, ... of the values for
+all of them, so the cache is read once per eight tokens instead of once per token.
 
 **Decode path.** A single-token pass is recorded once at load as a list of kernel launches,
 each with its own kernel object and arguments bound to the persistent buffers. A token then

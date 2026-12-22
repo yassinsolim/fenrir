@@ -31,7 +31,7 @@ namespace {
 
 void usage() {
     std::fprintf(stderr,
-                 "usage: fenrir-bench                       hardware roofline (CPU + OpenCL bandwidth, Q4_0 GEMV)\n"
+                 "usage: fenrir-bench                       hardware roofline (bandwidth, Q4_0 decode GEMV and prefill GEMM)\n"
                  "       fenrir-bench -m model.gguf [opts]  prompt processing (pp) and generation (tg) speed\n"
                  "       fenrir-bench -m model.gguf --parity [--prompt TEXT] [-n N] [gates]\n"
                  "       fenrir-bench -m model.gguf --perplexity FILE [-c N] [-b N] [--chunks N]\n\n"
@@ -217,10 +217,12 @@ void opencl_roofline() {
         std::printf("  read bandwidth           %7.2f GB/s\n", static_cast<double>(bytes) / dt / 1e9);
     }
 
-    // Production coalesced Q4_0 GEMV kernel on the production repack.
+    // Production Q4_0 kernels on the production repack: the decode GEMV and the prefill GEMM.
     {
         const GemvProblem prob;
-        const PackedShard packed = repack_rows(prob.tensor, 0, GemvProblem::kM, nullptr);
+        constexpr int kM = GemvProblem::kM;
+        constexpr int kK = GemvProblem::kK;
+        const PackedShard packed = repack_rows(prob.tensor, 0, kM, nullptr);
         std::vector<cl::Buffer> qs, d;
         for (int c = 0; c < prob.copies(); ++c) {
             qs.push_back(ctx->buffer(packed.qs.size(), cl::CL_MEM_READ_ONLY));
@@ -228,20 +230,23 @@ void opencl_roofline() {
             ctx->write(qs.back(), packed.qs.data(), packed.qs.size());
             ctx->write(d.back(), packed.d.data(), packed.d.size());
         }
+        const auto rows_pad = static_cast<int32_t>(packed.rows_pad);
+        const auto nb = static_cast<int32_t>(packed.nb);
+        const auto no_bias = static_cast<cl::cl_mem>(nullptr);
+
         cl::Buffer x = ctx->buffer(prob.x_half.size() * 2, cl::CL_MEM_READ_ONLY);
-        cl::Buffer y = ctx->buffer(static_cast<size_t>(GemvProblem::kM) * 4);
+        cl::Buffer y = ctx->buffer(static_cast<size_t>(kM) * 4);
         ctx->write(x, prob.x_half.data(), prob.x_half.size() * 2);
         cl::Kernel k = ctx->kernel("gemv_q4_0_u4_f16");
         const size_t global = static_cast<size_t>(packed.rows_pad);
         size_t local = kMatmulLocalSize;
         while (local > k.max_work_group()) local /= 2;
         const auto launch = [&](size_t c) {
-            ctx->args(k, qs[c], d[c], x, y, static_cast<cl::cl_mem>(nullptr), GemvProblem::kM,
-                      static_cast<int32_t>(packed.rows_pad), static_cast<int32_t>(packed.nb), 0);
+            ctx->args(k, qs[c], d[c], x, y, no_bias, kM, rows_pad, nb, 0, 0);
             ctx->launch(k, 1, &global, &local);
         };
         launch(0);
-        std::vector<float> out(GemvProblem::kM);
+        std::vector<float> out(kM);
         ctx->read(y, out.data(), out.size() * 4);
         const Parity p = compare(out.data(), prob.ref_f16x.data(), out.size());
         for (size_t c = 0; c < qs.size(); ++c) launch(c);
@@ -252,8 +257,62 @@ void opencl_roofline() {
         ctx->finish();
         const double dt = (now_seconds() - t0) / iters;
         std::printf("  Q4_0 GEMV %dx%d         %7.2f GB/s  (%.3f ms)  parity vs FP64: max_abs %.5f, cos %.6f  [gemv_q4_0_u4_f16, wg %zu%s]\n",
-                    GemvProblem::kM, GemvProblem::kK, prob.bytes() / dt / 1e9, dt * 1e3, p.max_abs, p.cosine, local,
+                    kM, kK, prob.bytes() / dt / 1e9, dt * 1e3, p.max_abs, p.cosine, local,
                     dev.fp16 ? ", fp16 math" : ", fp32 math");
+
+        // Prefill GEMM: a 64-token prompt chunk through the tiled kernel, launched as the backend does.
+        constexpr int kTokens = 64;
+        std::mt19937 rng(99);
+        std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
+        std::vector<uint16_t> xt(static_cast<size_t>(kTokens) * kK);
+        for (uint16_t& h : xt) h = fp32_to_fp16(unit(rng));
+        const int checked[] = {0, kTokens / 2, kTokens - 1};
+        std::vector<std::vector<float>> xc;
+        for (const int t : checked) {
+            xc.emplace_back(kK);
+            for (int i = 0; i < kK; ++i) xc.back()[static_cast<size_t>(i)] = fp16_to_fp32(xt[static_cast<size_t>(t) * kK + static_cast<size_t>(i)]);
+        }
+        std::vector<std::vector<double>> want(std::size(checked), std::vector<double>(kM));
+        std::vector<float> row(kK);
+        for (int r = 0; r < kM; ++r) {
+            dequantize_row(GgmlType::Q4_0, prob.tensor.row(r), row.data(), kK);
+            for (size_t c = 0; c < std::size(checked); ++c) {
+                double s = 0.0;
+                for (int i = 0; i < kK; ++i) s += static_cast<double>(row[static_cast<size_t>(i)]) * xc[c][static_cast<size_t>(i)];
+                want[c][static_cast<size_t>(r)] = s;
+            }
+        }
+        cl::Buffer xg = ctx->buffer(xt.size() * 2, cl::CL_MEM_READ_ONLY);
+        cl::Buffer yg = ctx->buffer(static_cast<size_t>(kTokens) * kM * 4);
+        ctx->write(xg, xt.data(), xt.size() * 2);
+        cl::Kernel kg = ctx->kernel("gemm_q4_0_u4_f16");
+        size_t gemm_local = kMatmulLocalSize;
+        while (gemm_local > kg.max_work_group()) gemm_local /= 2;
+        const GemmLaunch g = gemm_launch(packed.rows_pad, kTokens, gemm_local, dev.compute_units);
+        const auto launch_gemm = [&](size_t c) {
+            ctx->args(kg, qs[c], d[c], xg, yg, no_bias, kM, rows_pad, nb, 0, kTokens, kM, 0);
+            ctx->launch(kg, 2, g.global, g.local);
+        };
+        launch_gemm(0);
+        std::vector<float> got(static_cast<size_t>(kTokens) * kM);
+        ctx->read(yg, got.data(), got.size() * 4);
+        Parity pg{0.0f, 1.0};
+        for (size_t c = 0; c < std::size(checked); ++c) {
+            const Parity pc = compare(got.data() + static_cast<size_t>(checked[c]) * kM, want[c].data(), kM);
+            pg.max_abs = std::max(pg.max_abs, pc.max_abs);
+            pg.cosine = std::min(pg.cosine, pc.cosine);
+        }
+        for (size_t c = 0; c < qs.size(); ++c) launch_gemm(c);
+        ctx->finish();
+        const int gemm_iters = 10;
+        const double t1 = now_seconds();
+        for (int i = 0; i < gemm_iters; ++i) launch_gemm(static_cast<size_t>(i) % qs.size());
+        ctx->finish();
+        const double dt_gemm = (now_seconds() - t1) / gemm_iters;
+        std::printf("  Q4_0 GEMM %dx%dx%d   %7.1f GFLOP/s (%.3f ms, %.1fx the GEMV per token)  parity vs FP64: max_abs %.5f, "
+                    "cos %.6f  [gemm_q4_0_u4_f16, wg %zux%zu, %zu token tiles]\n",
+                    kM, kK, kTokens, 2.0 * kM * kK * kTokens / dt_gemm / 1e9, dt_gemm * 1e3, dt * kTokens / dt_gemm,
+                    pg.max_abs, pg.cosine, g.local[0], g.local[1], g.global[1] / g.local[1]);
     }
 }
 

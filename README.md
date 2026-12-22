@@ -18,8 +18,11 @@ an **ARM64 NEON `sdot` CPU backend** that doubles as the numerical reference.
   `Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 Q6_K F16 F32` (the mix real "Q4_0" files contain: a Q6_K embedding,
   a few Q4_1 tensors, ...), SentencePiece and byte-level BPE tokenizers that match llama.cpp's
   reference vectors.
-- **Three binaries.** `fenrir-run` (CLI), `fenrir-bench` (roofline, pp/tg, parity and perplexity
-  gates) and `fenrir-serve` (OpenAI-compatible HTTP + SSE with load-on-demand and idle unload).
+- **Three binaries.** `fenrir-run` (one-shot CLI and an interactive terminal chat),
+  `fenrir-bench` (roofline, pp/tg, parity and perplexity gates) and `fenrir-serve`
+  (OpenAI-compatible HTTP + SSE with load-on-demand, idle unload and a built-in offline chat UI).
+- **Standalone on the device.** `scripts/install-termux.sh` builds and installs everything inside
+  Termux, so a handheld runs Fenrir with no computer attached.
 - **Fail-closed memory.** Before allocating, Fenrir compares weights + KV cache against
   `MemAvailable` (minus 1 GiB) and refuses with a suggested `--ctx` instead of taking the
   device down.
@@ -62,9 +65,32 @@ scripts/deploy-adb.sh -m Llama-3.2-3B-Instruct-Q4_0.gguf --serve
 `ANDROID_HOME` or the usual SDK directories. Presets: `android-arm64`, `host-debug`,
 `host-release`.
 
+### Termux on the device (standalone)
+
+Inside [Termux](https://termux.dev) on the handheld itself:
+
+```sh
+pkg install git
+git clone https://github.com/yassinsolim/fenrir && cd fenrir
+scripts/install-termux.sh          # pkg install clang cmake ninja, native build, install to $PREFIX/bin
+fenrir-run -m ~/models/Llama-3.2-3B-Instruct-Q4_0.gguf --chat
+```
+
+To skip the on-device build, copy binaries made by `scripts/build-android.sh` to the device and
+install them with `scripts/install-termux.sh --binary-dir DIR` (they are copied into `$PREFIX`, so
+a directory on `/sdcard` works even though shared storage is mounted `noexec`). Other options:
+`--prefix`, `--build-dir`, `--jobs`, `--no-deps`.
+
+The installer puts small launchers for `fenrir-run`, `fenrir-bench` and `fenrir-serve` on
+`$PREFIX/bin` that add `/vendor/lib64` to `LD_LIBRARY_PATH`, so the Adreno OpenCL driver can load
+its own libraries from Termux; the binaries live in `$PREFIX/libexec/fenrir`. Termux's libc++ is
+shared-only, so for the static libc++ link the installer uses `ndk-multilib` when needed. Run
+`termux-wake-lock` before a long `fenrir-serve` session so Android does not suspend it.
+
 ## Tools
 
 ```text
+fenrir-run   -m model.gguf --chat                # interactive chat (also: no -p, or -I)
 fenrir-run   -m model.gguf -p "prompt" -n 64 --temp 0 --backend opencl|cpu --ctx 4096
 fenrir-bench                         # CPU and Adreno bandwidth + Q4_0 GEMV roofline with FP64 parity
 fenrir-bench -m model.gguf           # pp / tg tokens per second and effective GB/s, all backends
@@ -75,6 +101,32 @@ fenrir-serve -m model.gguf --port 8080 --sleep-idle-seconds 300
 
 `--ctx` defaults to 4096; `--ctx 0` means the trained context capped at 4096. A 131,072-token
 Llama 3.2 context would need ~15 GB of KV cache, so Fenrir never allocates it implicitly.
+
+### Interactive chat
+
+`fenrir-run -m model.gguf --chat` (or any `fenrir-run` without `-p`/`-f`, or with `-I`) opens a
+terminal chat that works in Termux and over `adb shell -t`. With `-p`, `fenrir-run` stays the
+one-shot generator it always was; `-I -p TEXT` starts the chat with `TEXT` as the first message.
+
+- A header with the model summary, backend, context length, chat template and sampling settings.
+- Replies stream token by token, followed by a status line: prefill and decode tokens per second,
+  prompt tokens reused from the KV cache, a KV cache bar (`[###---------] 1342/4096`) and the
+  elapsed time. Ctrl+C stops a reply; the conversation keeps its KV cache between turns.
+- When the conversation outgrows the context, the oldest messages are dropped to make room.
+- End a line with `\` to continue the message on the next line.
+
+| Command | Effect |
+| --- | --- |
+| `/help` | list the commands |
+| `/clear` | forget the conversation and reset the KV cache |
+| `/system [TEXT\|-]` | show, set or (with `-`) remove the system prompt |
+| `/temp [T]` | show or set the temperature (0 = greedy) |
+| `/max-tokens [N]` | show or set the reply limit (default 1024, or `-n`; 0 = until the context is full) |
+| `/stats` | session prefill/decode throughput, effective bandwidth, KV cache and backend memory |
+| `/quit` | exit (also `/exit`, Ctrl+D, or Ctrl+C twice at the prompt) |
+
+Color turns off with `--no-color`, a non-empty `NO_COLOR`, `TERM=dumb`, or when stdout is not a
+terminal; piped input is echoed so scripted transcripts stay readable.
 
 ### Parity gate
 
@@ -102,14 +154,16 @@ only the second half of each chunk is scored. Use the same GGUF, text, `-c` and 
 
 | Endpoint | Method | Notes |
 | --- | --- | --- |
+| `/` | GET | built-in chat UI (one self-contained HTML page) |
 | `/health` | GET | `{"status":"ok","loaded":bool,...}` |
 | `/v1/models` | GET | model id, `context_length`, load status |
 | `/v1/chat/completions` | POST | `stream`, `temperature`, `top_p`, `top_k`, `seed`, `stop`, `max_tokens` / `max_completion_tokens`, `stream_options.include_usage`; string or `[{type:"text"}]` content |
+| `/models/load` | POST | load the model now instead of on the first chat request |
 | `/models/unload` | POST | free the model now |
 
-The model loads on the first chat request and unloads after `--sleep-idle-seconds` of
-inactivity. Prompt prefixes shared with the previous request are reused from the KV cache, and
-a client that disconnects mid-stream cancels generation.
+The model loads on the first chat request (or `POST /models/load`) and unloads after
+`--sleep-idle-seconds` of inactivity. Prompt prefixes shared with the previous request are
+reused from the KV cache, and a client that disconnects mid-stream cancels generation.
 
 To use a phone or handheld as an OMP backend:
 
@@ -121,6 +175,42 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 
 Then point an OpenAI-compatible provider at `http://127.0.0.1:8080/v1`; the `model` field is
 optional.
+
+### Built-in web UI
+
+`fenrir-serve -m model.gguf` serves a chat page at `http://127.0.0.1:8080/`. It is one HTML page
+compiled into the binary (inline CSS and JavaScript, no CDNs, fonts or images), so it works fully
+offline in any browser on the device: dark, touch-sized, and laid out for the AYN Thor's 6" top
+and 3.92" bottom AMOLED screens as well as desktop browsers.
+
+- Streaming replies over SSE with Markdown rendering (headings, lists, tables, quotes, links) and
+  code blocks with a Copy button; a Stop button cancels generation on the server.
+- A status pill with the model id, backend, context length and loaded/unloaded state, and a
+  **Load / Unload** button (`POST /models/load`, `POST /models/unload`) that warms the model up
+  ahead of the first message or frees its memory immediately.
+- Per-reply badges with prefill and decode tokens per second, generated and cached tokens and the
+  elapsed time, taken from the server's `timings`.
+- A settings drawer for the system prompt, temperature, top-p and max tokens, plus Clear chat.
+  Settings and the conversation are kept in the browser's local storage.
+
+Open it from a computer with `adb forward tcp:8080 tcp:8080` (which `scripts/deploy-adb.sh
+--serve` sets up). To reach it from another device on the network, start the server with
+`--host 0.0.0.0`; there is no authentication, so only do that on a network you trust.
+
+### Pairing with Sledge
+
+[Sledge](https://github.com/yassinsolim/sledge), the on-device game optimization agent, talks to
+`http://127.0.0.1:8080/v1/chat/completions` by default, the same port `fenrir-serve` listens on.
+Run both in Termux, one per session:
+
+```sh
+fenrir-serve -m ~/models/Qwen2.5-3B-Instruct-Q4_0.gguf --port 8080   # session 1
+sledge chat                                                           # session 2
+```
+
+Sledge's dashboard (`sledge serve`, port 8787) can sit on the Thor's bottom screen while Fenrir's
+chat UI or the game uses the top one. Fenrir loads the model on Sledge's first request and unloads
+it after `--sleep-idle-seconds`, so the memory goes back to the game when the agent is idle.
 
 ## Measured on AYN Thor Max (Snapdragon 8 Gen 2 / Adreno 740, Android 13)
 
@@ -142,7 +232,7 @@ src/model    GGUF loader, quant formats, tokenizer, model description
 src/cpu      NEON sdot kernels and the CPU backend (the numerical reference)
 src/opencl   dlopen loader, context, repacking, OpenCL C kernels, GPU backend
 src/engine   Backend interface, sampler, chat templates, generation loop
-src/server   JSON and HTTP/SSE
+src/server   JSON, HTTP/SSE and the embedded chat UI
 tools        fenrir-run, fenrir-bench, fenrir-serve
 tests        GGUF/tokenizer/quant tests and FP64 parity tests
 ```
