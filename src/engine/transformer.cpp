@@ -1,0 +1,186 @@
+#include "engine/transformer.hpp"
+
+#include <algorithm>
+#include <stdexcept>
+
+#include "common/log.hpp"
+#include "common/timer.hpp"
+
+namespace fenrir {
+namespace {
+
+// Streams generated text to a sink, holding back bytes that may still turn
+// into a stop string or complete a multi-byte UTF-8 character.
+class TextEmitter {
+public:
+    TextEmitter(const std::vector<std::string>& stops, const std::function<bool(std::string_view)>& sink)
+        : stops_(stops), sink_(sink) {}
+
+    // Returns false once generation must end: a stop string matched or the
+    // sink cancelled.
+    bool push(std::string_view bytes) {
+        held_ += utf8_.push(bytes);
+        return drain(false);
+    }
+
+    void finish() {
+        if (stopped_ || cancelled_) return;
+        held_ += utf8_.flush();
+        drain(true);
+    }
+
+    bool stopped() const { return stopped_; }
+    bool cancelled() const { return cancelled_; }
+
+private:
+    bool drain(bool final) {
+        size_t hit = std::string::npos;
+        for (const std::string& stop : stops_) {
+            if (!stop.empty()) hit = std::min(hit, held_.find(stop));
+        }
+        if (hit != std::string::npos) {
+            emit(std::string_view(held_).substr(0, hit));
+            held_.clear();
+            stopped_ = true;
+            return false;
+        }
+        size_t keep = 0;
+        if (!final) {
+            for (const std::string& stop : stops_) {
+                if (stop.empty()) continue;
+                for (size_t len = std::min(stop.size() - 1, held_.size()); len > keep; --len) {
+                    if (held_.compare(held_.size() - len, len, stop, 0, len) == 0) {
+                        keep = len;
+                        break;
+                    }
+                }
+            }
+        }
+        const size_t n = held_.size() - keep;
+        if (n == 0) return true;
+        const bool ok = emit(std::string_view(held_).substr(0, n));
+        held_.erase(0, n);
+        return ok;
+    }
+
+    bool emit(std::string_view text) {
+        if (text.empty() || !sink_ || sink_(text)) return true;
+        cancelled_ = true;
+        return false;
+    }
+
+    const std::vector<std::string>& stops_;
+    const std::function<bool(std::string_view)>& sink_;
+    Utf8Stream utf8_;
+    std::string held_;
+    bool stopped_ = false;
+    bool cancelled_ = false;
+};
+
+}  // namespace
+
+std::unique_ptr<Transformer> Transformer::load(const TransformerOptions& options) {
+    const double t0 = now_seconds();
+    std::unique_ptr<Transformer> tr(new Transformer());
+    tr->model_ = Model::load(options.model_path);
+    BackendOptions bo = options.backend_options;
+    const int n_ctx_train = tr->config().n_ctx_train;
+    bo.n_ctx = resolve_context(bo.n_ctx, n_ctx_train);
+    if (n_ctx_train > 0 && bo.n_ctx > n_ctx_train) {
+        log::warn("--ctx %d exceeds the %d positions %s was trained on", bo.n_ctx, n_ctx_train,
+                  tr->config().name.c_str());
+    }
+    tr->backend_ = create_backend(options.backend, *tr->model_, bo);
+    tr->logits_.resize(static_cast<size_t>(tr->config().n_vocab));
+    tr->load_seconds_ = now_seconds() - t0;
+    return tr;
+}
+
+int32_t Transformer::evaluate(const int32_t* tokens, int n, bool want_logits, Sampler* sampler) {
+    int32_t next = -1;
+    const int batch = backend_->max_batch();
+    const bool greedy = sampler == nullptr || sampler->greedy();
+    for (int i = 0; i < n; i += batch) {
+        const int m = std::min(batch, n - i);
+        const int pos = static_cast<int>(cached_.size());
+        const bool last = want_logits && i + m == n;
+        if (last && greedy) {
+            next = backend_->forward_argmax(tokens + i, m, pos);
+        } else {
+            backend_->forward(tokens + i, m, pos, last ? logits_.data() : nullptr);
+            if (last) next = sampler->sample(logits_.data(), config().n_vocab);
+        }
+        cached_.insert(cached_.end(), tokens + i, tokens + i + m);
+    }
+    return next;
+}
+
+GenerationStats Transformer::generate(const std::vector<int32_t>& prompt, const GenerationParams& params,
+                                      const std::function<bool(std::string_view)>& on_text) {
+    GenerationStats st;
+    st.n_prompt = static_cast<int>(prompt.size());
+    st.finish_reason = "length";
+    if (prompt.empty()) throw std::invalid_argument("empty prompt");
+    const int n_ctx = backend_->n_ctx();
+    if (st.n_prompt >= n_ctx) {
+        throw std::runtime_error("prompt is " + std::to_string(st.n_prompt) + " tokens but the context holds " +
+                                 std::to_string(n_ctx) + " (raise --ctx)");
+    }
+
+    size_t common = 0;
+    while (common < cached_.size() && common < prompt.size() && cached_[common] == prompt[common]) ++common;
+    if (common == prompt.size()) --common;  // the last prompt token must run to produce logits
+    cached_.resize(common);
+    st.n_cached = static_cast<int>(common);
+
+    Sampler sampler(params.sampling);
+    const double t0 = now_seconds();
+    int32_t next = evaluate(prompt.data() + common, static_cast<int>(prompt.size() - common), true, &sampler);
+    st.prefill_seconds = now_seconds() - t0;
+
+    TextEmitter emitter(params.stop, on_text);
+    const double t1 = now_seconds();
+    while (st.n_generated < params.max_tokens) {
+        if (!params.ignore_eos && tokenizer().is_eog(next)) {
+            st.finish_reason = "stop";
+            break;
+        }
+        ++st.n_generated;
+        if (!emitter.push(tokenizer().decode_token(next))) break;
+        if (st.n_generated == params.max_tokens || static_cast<int>(cached_.size()) >= n_ctx) break;
+        const int32_t token = next;
+        next = evaluate(&token, 1, true, &sampler);
+        ++st.n_decode;
+    }
+    emitter.finish();
+    if (emitter.stopped()) st.finish_reason = "stop";
+    if (emitter.cancelled()) st.finish_reason = "cancelled";
+    st.decode_seconds = now_seconds() - t1;
+    return st;
+}
+
+double Transformer::bench_prefill(int n_tokens) {
+    if (n_tokens <= 0 || n_tokens >= backend_->n_ctx()) throw std::invalid_argument("prefill length outside the context");
+    reset();
+    const int vocab = std::max(1, tokenizer().size());
+    std::vector<int32_t> tokens(static_cast<size_t>(n_tokens));
+    for (int i = 0; i < n_tokens; ++i) tokens[static_cast<size_t>(i)] = static_cast<int32_t>((i * 7919 + 13) % vocab);
+    const double t0 = now_seconds();
+    evaluate(tokens.data(), n_tokens, true, nullptr);
+    return now_seconds() - t0;
+}
+
+double Transformer::bench_decode(int n_tokens) {
+    if (static_cast<int>(cached_.size()) + n_tokens > backend_->n_ctx()) {
+        throw std::invalid_argument("decode length outside the context");
+    }
+    int32_t token = cached_.empty() ? 0 : cached_.back();
+    const double t0 = now_seconds();
+    for (int i = 0; i < n_tokens; ++i) {
+        const int32_t in = token;
+        token = evaluate(&in, 1, true, nullptr);
+    }
+    return now_seconds() - t0;
+}
+
+}  // namespace fenrir

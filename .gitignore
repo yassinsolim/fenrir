@@ -1,0 +1,17 @@
+# Build trees
+build/
+build-*/
+/out/
+
+# Models and run artifacts
+*.gguf
+/models/
+*.log
+
+# Editors and OS
+.vscode/
+.idea/
+.cache/
+*.swp
+.DS_Store
+compile_commands.json
