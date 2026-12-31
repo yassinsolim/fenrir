@@ -1,0 +1,58 @@
+name: ci
+
+# The host build runs the CPU backend and every test: chat, GGUF tokenizers, NEON parity against
+# the FP64 reference, and the STQ streaming path. The Android build proves the arm64 binary keeps
+# compiling. Both run on every push.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build
+      - name: Configure (release)
+        run: cmake --preset host-release
+      - name: Build
+        run: cmake --build --preset host-release --parallel
+      - name: Test
+        run: ctest --test-dir build-host --output-on-failure
+      - name: Build debug
+        run: |
+          cmake --preset host-debug
+          cmake --build --preset host-debug --parallel
+      - name: Test (debug)
+        run: ctest --test-dir build-host-debug --output-on-failure
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install the Android NDK
+        run: |
+          set -e
+          curl -fsSL -o ndk.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          echo "59c2f6dc96743b5daf5d1626684640b20a6bd2b1d85b13156b90333741bad5cc  ndk.zip" | sha256sum -c -
+          unzip -q ndk.zip -d "$RUNNER_TEMP/ndk"
+      - name: Build for arm64-v8a
+        run: |
+          cmake --preset android-arm64 -DANDROID_NDK="$RUNNER_TEMP/ndk/android-ndk-r27c"
+          cmake --build --preset android-arm64 --parallel
+        env:
+          ANDROID_NDK: ${{ runner.temp }}/ndk/android-ndk-r27c
